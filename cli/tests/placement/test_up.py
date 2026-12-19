@@ -818,7 +818,7 @@ def test_the_minute_check_prices_each_admitted_prompts_bytes_at_each_boxs_per_gb
     [
         ("deepseek-v4-tiny", (), "has no one ring of its own"),
         ("deepseek-v4-tiny", ("--stages", "3"), "records no K of its own"),
-        (FLASH_0731_ID, ("--stages", "4"), "warm-up starts its plugin's ring cuts of 3 stages, not 4"),
+        (FLASH_0731_ID, ("--stages", "4"), "warm-up starts its plugin's ring cuts of 3 or 7 stages, not 4"),
     ],
     ids=["no ring cut", "a cut but no K", "a warmed model at a count its plugin doesn't cut"],
 )

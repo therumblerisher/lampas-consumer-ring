@@ -169,13 +169,12 @@ def stage_gb(ring: RingModel) -> int:
 
 
 def default_stages(model: str) -> int:
-    """The stage count of the model's one ring cut; `PreconditionError` when the model has no such default."""
+    """The fewest stages among the model's recorded ring cuts; `PreconditionError` when it records none."""
     cuts = models.model(model).ring_cuts
-    if len(cuts) != 1:
+    if not cuts:
         reason = f"{model} has no one ring of its own; give its stage count after --, as -- --stages N"
         raise PreconditionError(reason)
-    (count,) = cuts
-    return count
+    return min(cuts)
 
 
 def candidates_refusal(candidates: int | None, stages: int) -> str | None:
