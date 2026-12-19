@@ -19,12 +19,11 @@ nothing (census/<time>.json). The steps, in order, and what each writes:
     probe    the edge matrix, connects per ordered pair, skipping pairs whose round trip decides nothing (probe.json),
              and destroy each box whose refused listener or own visit it pins on the box (release.json)
     burst    verify frames on every usable directed edge that can carry a hop (burst.json, its logs under logs/)
-    choose   the lowest-lap ring within the seed's bar and a spare, each hop between two networks, one stage a
-             cluster (a vast host, a /24 network or a cloud zone), with --body a
-             candidate seated between the head and the tail, with --head one seated at the head, for a seed made with
-             --alternate a vast box between every two cloud boxes and AWS only when vast and GCP can't fill the ring
-             (choice.json);
-             a ring that takes a site's free cards is planned, exit 4, for add --fill, and with --held none is
+    choose   the lowest-lap ring within the seed's bar and a spare, each hop between two networks, one stage a cluster
+             (a vast host, a /24 network or a cloud zone), with --body seated between head and tail, with --head seated
+             at the head, for --alternate a vast box between every two cloud boxes and AWS only when vast and GCP can't
+             fill the ring (choice.json); a ring that takes a site's free cards is planned, exit 4, for add --fill, and
+             with --held none is
     trace    each chosen hop's route both ways, with each address's origin AS and the hop's proof (traces/<time>.json);
              a hop not proven to cross the public internet refuses the ring, here and at the ring launcher
     survey   --light, ICMP echoes and the path MTU over every pair of checked candidates both ways, after check;
@@ -288,6 +287,7 @@ def seed_step(
         max_usd_per_download_gb=rule.max_usd_per_download_gb,
         min_reliability=rule.min_reliability,
         stage_gb=args.stage_gb,
+        min_ram_gb=args.min_ram_gb,
         rounds_per_s=args.rounds_per_s,
         skip_hosts=sorted(args.skip_host),
         keys_dir=args.keys_dir,

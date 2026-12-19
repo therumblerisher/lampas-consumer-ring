@@ -33,19 +33,9 @@ as another's. A record that came back is read as the stage's history only once p
 again and only when its lines are a history (`stage_history.proven_history`), so a line lost here, even a whole last
 one, refuses by name too.
 
-Every remote wait is bounded: the ready line, the stop, each call by the pacing's call bound and each scp by
-`box.COPY_TIMEOUT_S`, and each ends by the rental's deadline when the stage's box carries one (`Box.wait`), as the
-launcher's boxes do; the copy's proof and flush here take that wait too. The claim, the script's and the manifest's
-sends, the path's write and the record's proof and copy are asked again within their step's wait (`Box.tried`). A box's
-stop (`Box.stop`), the launcher's when it stops, ends the start, the delivery and the stream at once, a call in flight
-included, but never a stop of the stage, which is the cleanup a stop asks for and ends by the deadline alone. Each act
-on the box reads the box's owner first (`Box.refusal`): the start before its claim, the delivery, the stop of a refused
-or abandoned start, and `close` before its stop and again before its proof, so a stage on a box relabelled since an
-earlier read is left running there for its owner (`NotOursError`, `leave`). What a look brings back is kept here to its
-bound: the ready look to LOOK_BYTES, a refused stage's log to its last LOG_TAIL_BYTES. A box with a room
-(`Box.room_bytes`), as the launcher's are, holds the record's copy and its streamed copy here to it: a copy that
-outgrows it is refused by name and kept nowhere, and the stream keeps no byte past it. Left out: a stage whose box
-restarts (a heal).
+Every remote wait is bounded and ends by the rental's deadline (`Box.wait`); each act reads the box's owner first
+(`Box.refusal`) so a relabelled box is left running (`NotOursError`, `leave`). Looks and pulls stay within their byte
+bounds (`LOOK_BYTES`, `LOG_TAIL_BYTES`, `Box.room_bytes`). Left out: a stage whose box restarts (a heal).
 """
 
 import secrets
@@ -197,6 +187,8 @@ class RemoteStage:
     checkpoint_folder: str | None = None
     adapter: str = RING_TRANSPORT
     ports: tuple[int, ...] = ()
+    expert_offload: bool = False
+    expert_cache_gb: float | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -231,6 +223,8 @@ class TailStage:
     device: str = "cpu"
     checkpoint_folder: str | None = None
     adapter: str = RING_TRANSPORT
+    expert_offload: bool = False
+    expert_cache_gb: float | None = None
 
 
 def keep_warm_flag(switch: bool | None) -> list[str]:
@@ -324,7 +318,9 @@ class RemoteStageProcess:
         `nsys.nsys-rep` in its record folder. With `flags.hold_for_go_s`, it holds once built for its go."""
         box.confirm_ours()
         local_dir.mkdir(parents=True, exist_ok=True)
-        variables = models.gpu_environment(stage.device)
+        variables = models.gpu_environment(
+            stage.device, expert_offload=stage.expert_offload, expert_cache_gb=stage.expert_cache_gb
+        )
         window = flags.window(node_id)
         capture = [] if window is None else nsys_window(NSYS, PurePosixPath(stage.record_dir) / "nsys", window)
         recorded = (("--frame-digests", flags.frame_digests), ("--frame-payloads", flags.frame_payloads))

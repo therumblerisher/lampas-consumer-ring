@@ -91,6 +91,12 @@ def _search_options(step: argparse.ArgumentParser) -> None:
         "--stage-gb", type=at_least(0), default=0, help="the GB of a stage's checkpoint files on each candidate"
     )
     step.add_argument(
+        "--min-ram-gb",
+        type=finite_at_least_zero,
+        default=0.0,
+        help="the least host RAM an offer may have, in decimal GB; 0 by default",
+    )
+    step.add_argument(
         "--model", default=models.NAMES["deepseek-v4-flash"], help="the model whose verify frame the bursts send"
     )
     step.add_argument(

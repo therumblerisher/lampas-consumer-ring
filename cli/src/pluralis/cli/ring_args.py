@@ -15,7 +15,7 @@ from pluralis.cli.lines import PLACE_COMMAND
 from pluralis.cli.link_measure import CONNECTS
 from pluralis.cli.link_shape import MOST_DELAY_MS, MOST_MBIT_S
 from pluralis.cli.placement.arguments import IPERF_S, OMIT_S
-from pluralis.cli.quantities import at_least
+from pluralis.cli.quantities import at_least, positive_finite
 from pluralis.cli.ring_probe import LOADS, LONGEST_S, PREFLIGHT_S, ProbeLoad
 from pluralis.contracts.profile import TemperatureMilli, TopPMilli
 
@@ -148,6 +148,7 @@ def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
     )
     serving.add_argument("--blocks", type=Path, help="a paired plan (pluralis.cli.blocks) for the rate runs")
     serving.add_argument("--store", help="the weights store's base URL, for a model whose boxes fetch a checkpoint")
+    _offload_options(serving)
     serving.add_argument(
         "--probe",
         type=probe_load,
@@ -177,18 +178,7 @@ def parse_session_arguments(argv: Sequence[str]) -> argparse.Namespace:
         sub.add_argument("--place-dir", type=Path, required=True, help=f"the placement run's folder ({PLACE_COMMAND})")
         sub.add_argument("--run-dir", type=Path, required=True, help="the session's folder, new or empty for setup")
         sub.add_argument("--vastai", help="the vast CLI; the one the placement's seed recorded by default")
-    setting.add_argument(
-        "--commit", help="the commit every box runs; the checkout's HEAD, or an installed command's own, by default"
-    )
-    setting.add_argument(
-        "--draft-length", type=drafting_length, help="K, the stages' and every part's; the model's own by default"
-    )
-    setting.add_argument("--store", help="the weights store's base URL, for a model whose boxes fetch a checkpoint")
-    setting.add_argument(
-        "--probe-only",
-        action="store_true",
-        help="build the probe ring on every box and prepare no stage: no weights, no plan, --probe parts only",
-    )
+    _setup_options(setting)
     link_options(shaping, measuring)
     parting.add_argument("--name", required=True, help="the part's name, its records' folder on the tail")
     kind = parting.add_mutually_exclusive_group(required=True)
@@ -280,6 +270,31 @@ def paired_refusal(args: argparse.Namespace) -> str | None:
     if all(given) and (args.draft_length is not None or args.drafting_rule is not None):
         return "the arm sets the part's K and drafting rule; leave --draft-length and --drafting-rule out"
     return None
+
+
+def _setup_options(setting: argparse.ArgumentParser) -> None:
+    """Options of a session's `setup` command."""
+    setting.add_argument(
+        "--commit", help="the commit every box runs; the checkout's HEAD, or an installed command's own, by default"
+    )
+    setting.add_argument(
+        "--draft-length", type=drafting_length, help="K, the stages' and every part's; the model's own by default"
+    )
+    setting.add_argument("--store", help="the weights store's base URL, for a model whose boxes fetch a checkpoint")
+    _offload_options(setting)
+    setting.add_argument(
+        "--probe-only",
+        action="store_true",
+        help="build the probe ring on every box and prepare no stage: no weights, no plan, --probe parts only",
+    )
+
+
+def _offload_options(sub: argparse.ArgumentParser) -> None:
+    """Expert-offload flags shared by `tools/ring-run run` and `setup`."""
+    sub.add_argument("--expert-offload", action="store_true", help="enable CPU-to-GPU expert offloading")
+    sub.add_argument(
+        "--expert-cache-gb", type=positive_finite, help="GPU expert LRU cache budget in GB when offloading"
+    )
 
 
 def _coding_options(parting: argparse.ArgumentParser) -> None:

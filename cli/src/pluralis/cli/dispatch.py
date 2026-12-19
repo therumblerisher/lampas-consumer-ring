@@ -257,6 +257,17 @@ def command_line() -> argparse.ArgumentParser:
         else:
             sub.add_argument("--no-chat", action="store_true", help="serve the endpoint without the chat under it")
             sub.add_argument("--mean-hop-ms", type=positive_finite, metavar="MS", help=MEAN_HOP_HELP)
+            sub.add_argument(
+                "--consumer",
+                action="store_true",
+                help="rent consumer GPUs (RTX 5070 Ti / RTX 5070 with 64 GB host RAM) with expert offloading",
+            )
+            sub.add_argument(
+                "--expert-cache-gb",
+                type=positive_finite,
+                metavar="GB",
+                help="GPU expert LRU cache budget in GB when --consumer is set",
+            )
     return parser
 
 
@@ -340,6 +351,7 @@ def checked(args: argparse.Namespace, words: Sequence[str], seed_options: Sequen
     serving = args.command == "up" and not args.dry_run
     refused = None if args.target is None else models.name_refusal(args.target)
     refused = refused or up_inputs.seed_refusal(seed_options)
+    refused = refused or up_inputs.consumer_refusal(args)
     if refused is not None:
         say_stop(refused, None)
         return Exit.USAGE

@@ -124,10 +124,27 @@ def engine() -> Engine:
     return table().engine
 
 
-def gpu_environment(device: str) -> dict[str, str]:
+def offload_environment(*, expert_offload: bool = False, expert_cache_gb: float | None = None) -> dict[str, str]:
+    """The expert-offload environment variables when `expert_offload` is on, with the GPU LRU cache budget in GB when
+    `expert_cache_gb` names one; empty otherwise."""
+    if not expert_offload:
+        return {}
+    variables = {"PLURALIS_EXPERT_OFFLOAD": "1"}
+    if expert_cache_gb is not None:
+        variables["PLURALIS_EXPERT_CACHE_GB"] = f"{expert_cache_gb:g}"
+    return variables
+
+
+def gpu_environment(
+    device: str, *, expert_offload: bool = False, expert_cache_gb: float | None = None
+) -> dict[str, str]:
     """The gpu lane's variables a stage on `device` needs before its first cuBLAS call (`Table.gpu_environment`, from
-    `tools/lanes.toml`); none for the CPU."""
-    return {} if device == "cpu" else dict(table().gpu_environment)
+    `tools/lanes.toml`), plus expert-offload settings when enabled; none for the CPU."""
+    if device == "cpu":
+        return {}
+    return dict(table().gpu_environment) | offload_environment(
+        expert_offload=expert_offload, expert_cache_gb=expert_cache_gb
+    )
 
 
 def model(model_id: str) -> Model:

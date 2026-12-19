@@ -479,6 +479,8 @@ class SetUp:
     drafts: int
     doing: str
     log: str
+    expert_offload: bool = False
+    expert_cache_gb: float | None = None
 
 
 def set_up_and_run(  # why: the run's lines and folder, its ring, the setup's words, what it reaches and what runs
@@ -503,6 +505,8 @@ def set_up_and_run(  # why: the run's lines and folder, its ring, the setup's wo
                 lines.step("spend", spend_said(lines, ring, order))
                 words = ["setup", "--place-dir", str(place_dir), "--run-dir", str(ring_dir), "--commit", given.commit]
                 words += ["--draft-length", str(given.drafts), "--store", given.store]
+                words += ["--expert-offload"] if given.expert_offload else []
+                words += [] if given.expert_cache_gb is None else ["--expert-cache-gb", f"{given.expert_cache_gb:g}"]
                 args = parse_session_arguments(words)
                 with lines.running("setup") as set_up:
                     ring, prepared = reach.prepare(args, args.commit)

@@ -169,6 +169,8 @@ class Work:
     workload: Path
     stages: Mapping[str, str] = field(default_factory=dict[str, str])
     probe: ring_probe.ProbeLoad | None = None
+    expert_offload: bool = False
+    expert_cache_gb: float | None = None
 
 
 def placed_ring(place_dir: Path, *, served: Sequence[str] = (), models: Collection[str] = MODELS) -> Placed:
@@ -379,7 +381,15 @@ def serve(placed: Placed, run_dir: Path, work: Work, vastai: str, *, gate_connec
         return EXIT_FAIL
     (run_dir / SETUP_FILE).write_text(work.setup, encoding="utf-8")
     (run_dir / DRIVER_FILE).write_text(with_gate(work.driver, placed.place_dir), encoding="utf-8")
-    write_plan(gpu_stage.on_gpus(plan_of(placed), home=HOME), run_dir / "plan.json")
+    write_plan(
+        gpu_stage.on_gpus(
+            plan_of(placed),
+            home=HOME,
+            expert_offload=work.expert_offload,
+            expert_cache_gb=work.expert_cache_gb,
+        ),
+        run_dir / "plan.json",
+    )
     with Threads(len(placed.boxes)) as pool:
         set_each = partial(set_up, run_dir=run_dir, deadline=placed.deadline, providers=providers)
         statuses = dict(zip(placed.boxes, pool.map(set_each, placed.boxes.values()), strict=True))
@@ -503,7 +513,16 @@ def work_of(args: argparse.Namespace, placed: Placed, commit: str) -> Work:
     draft_length = served_draft_length(placed.model.model_id, args.draft_length)
     if args.probe and (refused := ring_probe.mismatch(args.probe, placed.model.model_id, draft_length)):
         raise PreconditionError(refused)
-    stages = gpu_stage.scripts_of(placed.model, args.store, draft_length, int(placed.deadline.left_s()))
+    expert_offload = bool(getattr(args, "expert_offload", False))
+    expert_cache_gb: float | None = getattr(args, "expert_cache_gb", None)
+    stages = gpu_stage.scripts_of(
+        placed.model,
+        args.store,
+        draft_length,
+        int(placed.deadline.left_s()),
+        expert_offload=expert_offload,
+        expert_cache_gb=expert_cache_gb,
+    )
     setup = SETUP_SCRIPT.replace("@COMMIT@", commit).replace("@BRANCH@", BUNDLE_BRANCH).replace("@UV@", UV_VERSION)
     return Work(
         setup=setup.replace("@SYNC@", gpu_stage.sync_of(stages)),
@@ -511,6 +530,8 @@ def work_of(args: argparse.Namespace, placed: Placed, commit: str) -> Work:
         workload=args.workload,
         stages=stages,
         probe=args.probe,
+        expert_offload=expert_offload,
+        expert_cache_gb=expert_cache_gb,
     )
 
 

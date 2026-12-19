@@ -99,6 +99,8 @@ class RingPlan(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     mailbox: BoxPath | None = None
     key_dir: BoxPath | None = None
     transport: str = RING_TRANSPORT
+    expert_offload: bool = False
+    expert_cache_gb: float | None = None
 
     def __post_init__(self) -> None:
         """Refuse a transport no declaration names, which no stage's `--adapter` takes; msgspec's decode raises it as
@@ -130,6 +132,8 @@ class RingPlan(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
             checkpoint_folder=stage.checkpoint_folder,
             adapter=self.transport,
             ports=self.sampled_ports(index),
+            expert_offload=self.expert_offload,
+            expert_cache_gb=self.expert_cache_gb,
         )
 
     def tail_stage(self) -> TailStage:
@@ -141,6 +145,8 @@ class RingPlan(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
             device=tail.device,
             checkpoint_folder=tail.checkpoint_folder,
             adapter=self.transport,
+            expert_offload=self.expert_offload,
+            expert_cache_gb=self.expert_cache_gb,
         )
 
     def sampled_ports(self, index: int) -> tuple[int, ...]:

@@ -72,7 +72,7 @@ from typing import Final, TextIO
 
 import msgspec
 
-from pluralis.cli import models, progress, run_steps, runs, stops
+from pluralis.cli import gpu_stage, models, progress, run_steps, runs, stops
 from pluralis.cli.accounts import Setup
 from pluralis.cli.awake import hangup_ignored, kept_awake
 from pluralis.cli.box import SSH_SLACK_S, unread
@@ -128,13 +128,18 @@ LOG: Final = "up.log"
 type Said = list[tuple[str, str]]
 
 
+def _has_option(options: Sequence[str], option: str) -> bool:
+    """Whether `options` passes `option` in any spelling argparse accepts (`--opt`, `--opt=v`, or a unique prefix)."""
+    return any(len(word.split("=", 1)[0]) > len("--") and option.startswith(word.split("=", 1)[0]) for word in options)
+
+
 def seed_words(
     place_dir: Path, asked: Asked, shape: Shape, setup: Setup, *, planned: areas.Planned | None = None
 ) -> list[str]:
     """The seed's words for `up`'s ring of `shape` in `place_dir` (`run_steps.seed_words`): labelled for a ring
     (PURPOSE), with no cap, every guard armed for the setup time it allows (`ends.setup_hours`) plus
     `--hours`, `--candidates` as the pool and `--mean-hop-ms` as the mean bar. An operator's run adds its own options
-    last, so its `--count`, `--mean-hop-ms` and `--max-usd` win; a user's takes
+    last, so its `--count`, `--mean-hop-ms`, `--gpu`, `--min-ram-gb` and `--max-usd` win; a user's takes
     the plan's words (`planned_words`) and, once its plan has chosen an area, its set's size as the pool."""
     chosen = planned.chosen if planned else None
     words = run_steps.seed_words(
@@ -148,16 +153,28 @@ def seed_words(
     )
     words += [] if asked.mean_hop_ms is None else ["--mean-hop-ms", f"{asked.mean_hop_ms:g}"]
     if asked.seed_options:
-        return [*words, *asked.seed_options]
+        gpus = (
+            [word for name in shape.gpu_names for word in ("--gpu", name)]
+            if asked.consumer and not _has_option(asked.seed_options, "--gpu")
+            else []
+        )
+        ram = (
+            ["--min-ram-gb", f"{shape.min_ram_gb:g}"]
+            if shape.min_ram_gb > 0 and not _has_option(asked.seed_options, "--min-ram-gb")
+            else []
+        )
+        return [*words, *gpus, *ram, *asked.seed_options]
     return [*words, *planned_words(shape, planned)]
 
 
 def planned_words(shape: Shape, planned: areas.Planned | None) -> list[str]:
     """The words a user's seed takes after `run_steps.seed_words`, `up`'s and `reproduce`'s alike: both of the card's
-    editions and, once its plan has chosen an area, the plan's read and origins and the area's locations, so the seed
-    rents from the read the plan priced, and what the plan's at most takes off for the boxes released after choose,
-    the most any estimate of the run takes off that way (`pricing.Price.past`), as the plan priced its set."""
+    editions, any host RAM floor `shape` sets, and, once its plan has chosen an area, the plan's read and origins and
+    the area's locations, so the seed rents from the read the plan priced, and what the plan's at most takes off for
+    the boxes released after choose, the most any estimate of the run takes off that way (`pricing.Price.past`), as
+    the plan priced its set."""
     words = [word for name in shape.gpu_names for word in ("--gpu", name)]
+    words += ["--min-ram-gb", f"{shape.min_ram_gb:g}"] if shape.min_ram_gb > 0 else []
     chosen = planned.chosen if planned else None
     if planned and chosen and planned.price and planned.listing and planned.origins:
         words += ["--listing", str(planned.listing), "--origins", str(planned.origins)]
@@ -252,6 +269,8 @@ def next_command(asked: Asked) -> str:
     user gave, `--no-chat` among them, and an operator's seed options after `--`, so the command reads back as the run
     the dry run checked."""
     words = [command(), "up", models.name_of(asked.model)]
+    words += ["--consumer"] if asked.consumer else []
+    words += [] if asked.expert_cache_gb is None else ["--expert-cache-gb", f"{asked.expert_cache_gb:g}"]
     words += [] if asked.chat else ["--no-chat"]
     words += [] if asked.hours == DEFAULT_HOURS else ["--hours", f"{asked.hours:g}"]
     words += [] if asked.candidates is None else ["--candidates", str(asked.candidates)]
@@ -265,7 +284,7 @@ def next_command(asked: Asked) -> str:
 def resolved(asked: Asked) -> tuple[str, Shape] | str:
     """Resolve the ring's shape before reading the commit. Either read can raise PreconditionError. Return their
     values or the reason the shape rules out `--candidates`."""
-    shape = shape_of(asked.model, asked.stages, asked.store)
+    shape = shape_of(asked.model, asked.stages, asked.store, consumer=asked.consumer)
     commit = commit_of(asked.commit)
     return candidates_refusal(asked.candidates, shape.stages) or (commit, shape)
 
@@ -284,14 +303,21 @@ def dry_run(asked: Asked, setup: Setup, *, sources: areas.Sources | None = None)
     return [*said, ("next", next_command(asked))], EXIT_PASS
 
 
-def serve_script(draft_length: int, until_s: float) -> str:
+def serve_script(
+    draft_length: int,
+    until_s: float,
+    *,
+    expert_offload: bool = False,
+    expert_cache_gb: float | None = None,
+) -> str:
     """The tail's serving script: the serving driver at K = `draft_length` until `until_s`, its records in
-    OUT/SERVE."""
+    OUT/SERVE, with expert-offload env vars exported when `expert_offload` is True."""
     records_dir = f"$HOME/{OUT}/{SERVE}"
+    offload = gpu_stage.export_lines(expert_offload=expert_offload, expert_cache_gb=expert_cache_gb)
     return f"""set -uo pipefail
 cd "$HOME/work"
 {WORKSPACE_TOOLS}
-mkdir -p "{records_dir}"
+{offload}mkdir -p "{records_dir}"
 .venv/bin/python -m pluralis.testing.serve --plan "$HOME/{PLAN_FILE}" --out "{records_dir}/main" \\
   --draft-length {draft_length} --until {until_s:.0f}
 """
@@ -407,7 +433,15 @@ def run_in(
         ring, ended = placement_of(lines, log, run_dir / PLACE, seed, reach.place, candidates=asked.candidates)
         if ring is None:
             return ended
-        given = SetUp(commit=commit, store=asked.store, drafts=shape.drafts, doing="serving", log=LOG)
+        given = SetUp(
+            commit=commit,
+            store=asked.store,
+            drafts=shape.drafts,
+            doing="serving",
+            log=LOG,
+            expert_offload=asked.consumer,
+            expert_cache_gb=asked.expert_cache_gb,
+        )
         serving = replace(asked, commit=commit)
 
         def serve(ring: Placed, ring_dir: Path, lap_ms: float) -> str | None:
@@ -441,7 +475,10 @@ def _serve(
     draft_length = read_session(ring_dir).draft_length or 0
     serve_dir = ring_dir / "parts" / SERVE
     serve_dir.mkdir(parents=True)
-    (serve_dir / "part.sh").write_text(serve_script(draft_length, deadline_s), encoding="utf-8")
+    script_text = serve_script(
+        draft_length, deadline_s, expert_offload=asked.consumer, expert_cache_gb=asked.expert_cache_gb
+    )
+    (serve_dir / "part.sh").write_text(script_text, encoding="utf-8")
     making, what = tail.wait(SSH_SLACK_S), "the serving script's folder"
     folder = tail.tried(
         lambda: tail.ssh(f"mkdir -p {OUT}", timeout_s=making.left_s()), making, what=what, again=unread

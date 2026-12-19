@@ -1,18 +1,11 @@
 """The gpu lane's operator command, the CLI's `box` group, decides which vast.ai offer it rents, whether an instance is
 the one it created, and whether a run's results reached this machine whole.
 
-An offer is chosen by a fixed rule over the provider's records, cheapest first. The label `<owner>-<purpose>-<nonce>`
-goes into the create call, its nonce fresh per rental, so an instance under that whole label can only be this rental's.
-A destroy reads the instance back and acts only when its id and its whole label are the ones this rental recorded,
-never a prefix of the label. Nothing is destroyed until every file the box's manifest lists has arrived with its
-SHA-256. The rule keeps only a host whose driver runs CUDA 13 (`cuda_max_good`), which the lock's CUDA 13 build of
-torch needs, and a price per hour that keeps the whole rental under the spend ceiling, its download priced in, on a
-host whose own rental of the machine (`end_date`) ends no earlier than the run's deadline, since the host stops the box
-at that date. A rule for a box that runs the gpu lane's CPU torch arms passes over a CPU family known to lack
-avx512_bf16 and ranks one known to have it first (`pluralis.cli.cpu_families`). It rents one box per run, not a
-ring, so there is no placement and no journal of many hosts. The provider's CLI and ssh are left out, since `gpu_run`
-calls them. These functions take the provider's records and the copied files as data, so they are tested without a
-network. Every provider's account comes from the environment the commands run under (`setting`), never from a default.
+An offer is chosen cheapest first under a fixed rule (CUDA 13 driver, hourly + download cost within ceiling, host
+rental `end_date` past deadline, optional host RAM floor and avx512_bf16 CPU filter). Labels
+`<owner>-<purpose>-<nonce>` are checked whole before any destroy, and nothing is destroyed until every file the
+manifest lists arrives with its SHA-256. These functions take provider records and copied files as data so they test
+without a network; accounts come from the environment (`setting`), never a default.
 """
 
 import argparse
@@ -72,6 +65,7 @@ class OfferRefusal(StrEnum):
     GPU = "another_gpu"
     GPU_COUNT = "another_gpu_count"
     GPU_MEMORY = "gpu_memory_too_small"
+    HOST_MEMORY = "host_memory_too_small"
     CPU = "cpu_without_bf16"
     UNVERIFIED = "unverified_host"
     UNAVAILABLE = "not_rentable"
@@ -89,26 +83,15 @@ class OfferRefusal(StrEnum):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OfferRule:
-    """An offer must give `gpus` of one of the GPUs named, one by default, each with at least the memory
-    `min_gpu_bytes` gives its GPU's name (none when it gives the name nothing, as for a run without a checkpoint, whose
-    GPU holds no stage); the floor is each GPU's, since vast's `gpu_ram` is one GPU's memory and a stage runs on one
-    GPU. The host is verified and its driver runs at least `min_cuda`. Its hourly price, which includes the disk's,
-    over `hours` stays within `max_usd`, when the run has one, and so does the run's whole cost by its prices
-    (`run_cost`), which adds its download price over `download_gb`, what the run downloads, and its upload price over
-    `upload_gb`, what it sends, none by default; a run that sends any never takes an offer whose upload price its
-    record doesn't give. It offers at least `min_disk_gb` of disk, `min_reliability`, and `min_download_mbit` of
-    download, at most `max_usd_per_download_gb` a gigabyte. The host's rental of the machine must end no earlier than
-    `min_end_date`, the run's deadline in UTC epoch seconds, since at its end date the host stops the box, which no
-    guard on a stopped box can then destroy. An offer is also never taken on a host in `skip_hosts`, which the operator
-    names after its boxes failed, such as a host that could not pull the image, or the placement history holds dark, or
-    on a machine in `skip_machines`, one the history holds refused for a fault of its own, and an offer vast refused at
-    create is never taken while vast lists it from the start it had then, held in `skip_offers` as its id and that
-    start (`Offer.listed_utc`). With `cpu_bf16`, for a box that runs the gpu lane's CPU torch arms, the offer's
-    `cpu_name` must not name a family known to lack avx512_bf16 (`cpu_families.has_bf16`), and `choose` ranks a family
-    known to have it first."""
+    """An offer must give `gpus` of one of `gpu_names` (one by default), each with at least `min_gpu_bytes` for that
+    GPU and host RAM at least `min_ram_bytes` (0 disables the check). The host is verified, runs CUDA >= `min_cuda`,
+    meets disk, reliability, download speed and per-GB price floors, fits `max_usd` over `hours` including download
+    and upload (`run_cost`), ends no earlier than `min_end_date`, and skips `skip_hosts`, `skip_machines`, and
+    `skip_offers`. With `cpu_bf16`, passes over CPUs known to lack avx512_bf16 and ranks known-bf16 CPUs first."""
 
     gpu_names: frozenset[str]
     min_gpu_bytes: Mapping[str, int]
+    min_ram_bytes: int = 0
     max_usd: float | None
     hours: float
     download_gb: float
@@ -132,6 +115,8 @@ class OfferRule:
             raise OfferRuleError("hours", self.hours)
         if not _is_count(self.gpus):
             raise OfferRuleError("gpus", self.gpus, "an integer from 1 to the largest float")
+        if isinstance(self.min_ram_bytes, bool) or not isinstance(self.min_ram_bytes, int) or self.min_ram_bytes < 0:
+            raise OfferRuleError("min_ram_bytes", self.min_ram_bytes, "a non-negative integer")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -146,6 +131,7 @@ class Offer:
     gpu_name: str
     gpus: int
     gpu_bytes: int
+    ram_bytes: int | None = None
     usd_per_hour: float
     cuda: float
     disk_gb: float
@@ -287,6 +273,7 @@ def parse_offer(record: object) -> Offer | None:
     flags_present = isinstance(rentable, bool) and isinstance(rented, bool)
     if None in integers.values() or None in numbers.values() or not texts_present or not flags_present:
         return None
+    cpu_ram = _number(fields, "cpu_ram", MIB)
     return Offer(
         offer_id=cast("int", integers["id"]),
         machine_id=cast("int", integers["machine_id"]),
@@ -294,6 +281,7 @@ def parse_offer(record: object) -> Offer | None:
         gpu_name=cast("str", gpu_name),
         gpus=cast("int", integers["num_gpus"]),
         gpu_bytes=int(cast("float", numbers["gpu_ram"])),
+        ram_bytes=None if cpu_ram is None else int(cpu_ram),
         usd_per_hour=cast("float", numbers["dph_total"]),
         cuda=cast("float", numbers["cuda_max_good"]),
         disk_gb=cast("float", numbers["disk_space"]),
@@ -338,6 +326,10 @@ def refusal(offer: Offer, rule: OfferRule) -> OfferRefusal | None:
         (offer.gpu_name in rule.gpu_names, OfferRefusal.GPU),
         (offer.gpus == rule.gpus, OfferRefusal.GPU_COUNT),
         (offer.gpu_bytes >= rule.min_gpu_bytes.get(offer.gpu_name, 0), OfferRefusal.GPU_MEMORY),
+        (
+            rule.min_ram_bytes == 0 or (offer.ram_bytes is not None and offer.ram_bytes >= rule.min_ram_bytes),
+            OfferRefusal.HOST_MEMORY,
+        ),
         (not rule.cpu_bf16 or has_bf16(offer.cpu_name) is not False, OfferRefusal.CPU),
         (offer.verified, OfferRefusal.UNVERIFIED),
         (offer.rentable, OfferRefusal.UNAVAILABLE),

@@ -125,9 +125,10 @@ class Seed(msgspec.Struct, frozen=True, kw_only=True, omit_defaults=True):
     max_usd_per_download_gb: float | None = None
     # why: the seed rule's host reliability floor (`--min-reliability`), None in a record that doesn't name it
     min_reliability: float | None = None
-    # why: the other search options the seed's rule read (`fleet.offer_terms`), the GB of a stage's files, the verify
-    # rounds a second each box is priced for and the hosts passed over, so `place add` rents under the same rule
+    # why: the other search options the seed's rule read (`fleet.offer_terms`), the GB of a stage's files, the host RAM
+    # floor in decimal GB, the verify rounds a second each box is priced for and the hosts passed over
     stage_gb: float | None = None
+    min_ram_gb: float = 0.0
     rounds_per_s: float | None = None
     skip_hosts: list[int] = []
     trace_url: str = TRACE_URL

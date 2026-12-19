@@ -49,6 +49,11 @@ SET_BY_REPRODUCE: Final = SET_BY_UP | {"--transport", "--prereg"}
 # stage the same
 CARD: Final = "RTX PRO 6000"
 GPU_NAMES: Final = ("RTX PRO 6000 S", "RTX PRO 6000 WS")
+# why: consumer-GPU preset (`up --consumer`), 12-16 GB Blackwell cards backed by >=64 GB host RAM for expert offload
+CONSUMER_CARD: Final = "RTX 5070 / 5070 Ti"
+CONSUMER_GPU_NAMES: Final = ("RTX 5070 Ti", "RTX 5070")
+# units: decimal GB, accepting real 64 GB DDR5 hosts reporting 62,000-65,536 MiB while rejecting 32/48 GB hosts
+CONSUMER_MIN_RAM_GB: Final = 64.0
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -70,6 +75,8 @@ class Asked:
     seed_options: tuple[str, ...] = ()
     stages: int | None = field(init=False)
     default: bool = False
+    consumer: bool = False
+    expert_cache_gb: float | None = None
 
     def __post_init__(self) -> None:
         """Read only the stage count here. The seed reads the rest once the model's shape is known."""
@@ -94,7 +101,16 @@ def asked_of(args: argparse.Namespace, seed_options: Sequence[str]) -> Asked:
         commit=args.commit,
         seed_options=tuple(seed_options),
         default=args.target is None,
+        consumer=bool(getattr(args, "consumer", False)),
+        expert_cache_gb=getattr(args, "expert_cache_gb", None),
     )
+
+
+def consumer_refusal(args: argparse.Namespace) -> str | None:
+    """Why consumer-preset options are refused before anything rents: `--expert-cache-gb` without `--consumer`."""
+    if getattr(args, "expert_cache_gb", None) is not None and not getattr(args, "consumer", False):
+        return "refused: --expert-cache-gb needs --consumer; pass --consumer, or leave --expert-cache-gb out"
+    return None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -108,11 +124,15 @@ class Shape:
     stage_gb: int
     card: str = CARD
     gpu_names: tuple[str, ...] = GPU_NAMES
+    min_ram_gb: float = 0.0
 
 
-def shape_of(model: str, stages: int | None, store: str, *, drafts: int | None = None) -> Shape:
+def shape_of(
+    model: str, stages: int | None, store: str, *, drafts: int | None = None, consumer: bool = False
+) -> Shape:
     """The ring's stage count and K, from its model when omitted, and its stages' GB (`stage_gb`);
-    `PreconditionError` when the shape can't be resolved or the boxes can't be set up from `store`."""
+    `PreconditionError` when the shape can't be resolved or the boxes can't be set up from `store`. With
+    `consumer=True`, targets CONSUMER_GPU_NAMES with CONSUMER_MIN_RAM_GB host RAM."""
     if stages is None:
         stages = default_stages(model)
     if (drafts := drafts or models.model(model).draft_length) is None:
@@ -120,6 +140,15 @@ def shape_of(model: str, stages: int | None, store: str, *, drafts: int | None =
         raise PreconditionError(reason)
     ring = ring_model(model, stages)
     gpu_stage.check_ring(ring, store)
+    if consumer:
+        return Shape(
+            stages=stages,
+            drafts=drafts,
+            stage_gb=stage_gb(ring),
+            card=CONSUMER_CARD,
+            gpu_names=CONSUMER_GPU_NAMES,
+            min_ram_gb=CONSUMER_MIN_RAM_GB,
+        )
     return Shape(stages=stages, drafts=drafts, stage_gb=stage_gb(ring))
 
 

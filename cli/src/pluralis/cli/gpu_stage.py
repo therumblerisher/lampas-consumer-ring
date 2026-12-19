@@ -51,7 +51,7 @@ FETCH_RECORDS: Final = "fetch"
 SCRIPT: Final = f"""set -euo pipefail
 cd "$HOME/work"
 {WORKSPACE_TOOLS}
-py=.venv/bin/python
+@OFFLOAD_ENV@py=.venv/bin/python
 out="$HOME/{OUT}"
 folder="$HOME/{CHECKPOINT}"
 /usr/bin/time -v -o "$out/fetch-time.log" $py -m pluralis.engine.fetch @MODEL@ "$folder" --layers @START@ @END@ \\
@@ -70,21 +70,46 @@ def script_file(role: str) -> str:
     return f"{OUT}/prepare-{role}.sh"
 
 
-def script_of(model: RingModel, role: str, *, store: str, draft_length: int, deadline_s: int) -> str:
+def export_lines(*, expert_offload: bool = False, expert_cache_gb: float | None = None) -> str:
+    """Shell export lines for expert offloading, empty when `expert_offload` is False."""
+    variables = models.offload_environment(expert_offload=expert_offload, expert_cache_gb=expert_cache_gb)
+    return "".join(f"export {name}={shlex.quote(value)}\n" for name, value in variables.items())
+
+
+def script_of(  # why: the stage's cut, store, K, deadline and optional offload settings
+    model: RingModel,
+    role: str,
+    *,
+    store: str,
+    draft_length: int,
+    deadline_s: int,
+    expert_offload: bool = False,
+    expert_cache_gb: float | None = None,
+) -> str:
     """The setup script of the stage `role` holds of `model`, fetching from the store at `store` within
     `deadline_s`, the rental's seconds left, so the fetch's own bound never outlasts the rental, then warming the
-    stage when the model is WARMED."""
+    stage when the model is WARMED, with expert-offload env vars exported when `expert_offload` is True."""
     stage = [node_id for node_id, _, _ in model.partition].index(role)
     _, start, end = model.partition[stage]
     words = {"@MODEL@": model.model_id, "@STORE@": store, "@START@": start, "@END@": end, "@STAGE@": stage}
     words |= {"@STAGES@": len(model.partition), "@K@": draft_length, "@DEADLINE@": deadline_s}
-    filled = SCRIPT + (WARM if model.model_id in WARMED else "")
+    filled = (SCRIPT + (WARM if model.model_id in WARMED else "")).replace(
+        "@OFFLOAD_ENV@", export_lines(expert_offload=expert_offload, expert_cache_gb=expert_cache_gb)
+    )
     for marker, word in words.items():
         filled = filled.replace(marker, shlex.quote(str(word)))
     return filled
 
 
-def scripts_of(model: RingModel, store: str | None, draft_length: int, deadline_s: int) -> dict[str, str]:
+def scripts_of(  # why: the ring's model, store, K, deadline and optional offload settings
+    model: RingModel,
+    store: str | None,
+    draft_length: int,
+    deadline_s: int,
+    *,
+    expert_offload: bool = False,
+    expert_cache_gb: float | None = None,
+) -> dict[str, str]:
     """Each role's setup script for `model`, none for a model a ring serves on CPUs; `PreconditionError` before any
     box is reached for a ring `gpu_store` refuses."""
     if model.model_id not in MODELS:
@@ -92,7 +117,16 @@ def scripts_of(model: RingModel, store: str | None, draft_length: int, deadline_
     fetched = gpu_store(model, store)
     roles = [role for role, _, _ in model.partition]
     return {
-        role: script_of(model, role, store=fetched, draft_length=draft_length, deadline_s=deadline_s) for role in roles
+        role: script_of(
+            model,
+            role,
+            store=fetched,
+            draft_length=draft_length,
+            deadline_s=deadline_s,
+            expert_offload=expert_offload,
+            expert_cache_gb=expert_cache_gb,
+        )
+        for role in roles
     }
 
 
@@ -124,9 +158,11 @@ def sync_of(scripts: Mapping[str, str]) -> str:
     return GPU_SYNC if scripts else CPU_SYNC
 
 
-def on_gpus(plan: RingPlan, *, home: str) -> RingPlan:
-    """`plan` with each stage of a GPU model computing on the GPU from the checkpoint under the box's home; any other
-    model's plan as it is."""
+def on_gpus(
+    plan: RingPlan, *, home: str, expert_offload: bool = False, expert_cache_gb: float | None = None
+) -> RingPlan:
+    """`plan` with each stage of a GPU model computing on the GPU from the checkpoint under the box's home, and with
+    expert-offload settings when enabled; any other model's plan as it is."""
     if plan.model_id not in MODELS:
         return plan
     place = {"device": DEVICE, "checkpoint_folder": f"{home}/{CHECKPOINT}"}
@@ -134,6 +170,8 @@ def on_gpus(plan: RingPlan, *, home: str) -> RingPlan:
         plan,
         stages=tuple(structs.replace(stage, **place) for stage in plan.stages),
         tail=structs.replace(plan.tail, **place),
+        expert_offload=expert_offload,
+        expert_cache_gb=expert_cache_gb,
     )
 
 

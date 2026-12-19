@@ -610,8 +610,7 @@ def _cloud(candidate: Candidate, name: str | None = None) -> bool:
 
 def _options(seed: Seed, deadline: Deadline, *, max_usd: float | None, skip: Collection[int]) -> argparse.Namespace:
     """The seed's search options as `fleet.offer_terms` and `fleet.search` read them (`arguments._search_options`),
-    from its record, for the hours left to `deadline` under the run's cap, `max_usd`, which an offer alone must fit as
-    under the seed's rule, None for a run with none, with the hosts in `skip` passed over beside the seed's own."""
+    for the hours left to `deadline` under `max_usd` (None for none) with `skip` passed over beside the seed's own."""
     return argparse.Namespace(
         gpu=seed.gpu_names,
         max_usd=max_usd,
@@ -620,6 +619,7 @@ def _options(seed: Seed, deadline: Deadline, *, max_usd: float | None, skip: Col
         max_download_usd_per_gb=seed.max_usd_per_download_gb,
         min_reliability=seed.min_reliability,
         stage_gb=seed.stage_gb,
+        min_ram_gb=seed.min_ram_gb,
         model=seed.model_id,
         drafts=seed.drafts,
         stages=seed.stages,

@@ -29,10 +29,8 @@ ran to the deadline still has its teardown's time to bring the records home firs
 every provider's boxes through the provider port, vast's side of which is `pluralis.cli.vast`; the cloud boxes a seed
 rents beside vast's are `placement.cloud`'s.
 
-The read after a refusal judges every outstanding pick together. A pick whose machine is sampled through another
-offer keeps its row. The open places take the cheapest passing offers that keep each place in its own cluster, the
-combined set seating the ring within its ceiling. Any change to a place's price reaches the estimate before the
-rental can send another create.
+The read after a refusal judges every outstanding pick together: a sampled machine keeps its row, open places take
+the cheapest passing offers in distinct clusters within ceiling, and price changes reach the estimate before create.
 """
 
 import argparse
@@ -87,7 +85,7 @@ from pluralis.cli.provision import (
     keypair,
     offer_rule,
 )
-from pluralis.cli.rental import OfferRefusal, OfferRule, PreconditionError, numbered_labels, parse_offer, refusal
+from pluralis.cli.rental import MIB, OfferRefusal, OfferRule, PreconditionError, numbered_labels, parse_offer, refusal
 from pluralis.cli.vast import LIST_PAUSE_S, Created, Vast, VastProvider, attach_key, create
 
 # units: seconds. A candidate's guard destroys it this long after the seed's deadline: the bound of a teardown's copy
@@ -166,10 +164,8 @@ def read_input[T](path: Path, kind: type[T]) -> T:
 
 
 def offer_terms(args: argparse.Namespace, deadline: Deadline) -> tuple[Deadline, OfferRule]:
-    """The instant each box's guard ends it and the offer rule every step that plans, counts or rents judges offers by,
-    for the seed's search options in `args` (`arguments._search_options`) against `deadline`, the steps' own, passing
-    over each host and machine the user's placement history shows can't pass the check and each offer it holds gone
-    (`history.skips`)."""
+    """The instant each box's guard ends it and the offer rule for `args` against `deadline`, skipping hosts, machines
+    and gone offers recorded in placement history (`history.skips`)."""
     # why: the boxes live until their guards end them, GUARD_GRACE_S past the steps' deadline, so the offer rule prices
     # them and holds each host's rental end to that later instant
     guarded = Deadline.at(guard_deadline(deadline.utc), args.hours + GUARD_GRACE_S / 3600.0)
@@ -178,6 +174,8 @@ def offer_terms(args: argparse.Namespace, deadline: Deadline) -> tuple[Deadline,
     # hours it adds (`extend._estimate`); 3.6e-6 is 3,600 s an hour over 1e9 bytes a GB
     frames_gb_an_hour = frame_sizes(args.model, args.drafts, args.stages).verify_bytes * args.rounds_per_s * 3.6e-6
     skips = history.skips(history.read(state_dir()), datetime.now(UTC))
+    # units: decimal GB (10**9 bytes), accepting real 64 GB DDR5 hosts reporting 62,000-65,536 MiB
+    min_ram_gb = getattr(args, "min_ram_gb", 0.0) or 0.0
     rule = offer_rule(
         args.gpu,
         args.max_usd,
@@ -186,6 +184,7 @@ def offer_terms(args: argparse.Namespace, deadline: Deadline) -> tuple[Deadline,
         disk_gb=DEFAULT_DISK_GB + args.stage_gb,
         download_gb=DOWNLOAD_GB + args.stage_gb + frames_gb_an_hour * guarded.hours,
         min_gpu_bytes={},
+        min_ram_bytes=int(min_ram_gb * 10**9),
         max_usd_per_download_gb=args.max_download_usd_per_gb,
         upload_gb=frames_gb_an_hour * guarded.hours,
     )
@@ -199,7 +198,8 @@ def search(args: argparse.Namespace, vast: Vast, deadline: Deadline, *, location
     geolocations, when each names its country, and anywhere otherwise, read whole (`market.offers`), and the rule
     they are judged by against `deadline` (`offer_terms`)."""
     guarded, rule = offer_terms(args, deadline)
-    query = f"gpu_name in {json.dumps(args.gpu)} num_gpus=1 rentable=true verified=true"
+    ram = f" cpu_ram>={max(1, rule.min_ram_bytes // MIB)}" if rule.min_ram_bytes > 0 else ""
+    query = f"gpu_name in {json.dumps(args.gpu)} num_gpus=1 rentable=true verified=true{ram}"
     options = ("-o", "dph_total", "--limit", str(SEARCH_LIMIT), "--storage", str(rule.min_disk_gb))
     codes = [market.country_of(location) for location in locations]
     countries = {code for code in codes if code} if None not in codes else set[str]()

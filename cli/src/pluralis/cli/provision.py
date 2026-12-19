@@ -347,7 +347,7 @@ def keypair(run_dir: Path, label: str) -> str:
     return public
 
 
-def offer_rule(  # noqa: PLR0913  # why: the rule's eleven terms, each from one of the command's options
+def offer_rule(  # noqa: PLR0913  # why: the rule's twelve terms, each from one of the command's options
     gpu_names: Sequence[str],
     max_usd: float | None,
     deadline: Deadline,
@@ -356,6 +356,7 @@ def offer_rule(  # noqa: PLR0913  # why: the rule's eleven terms, each from one 
     disk_gb: int,
     download_gb: float,
     min_gpu_bytes: Mapping[str, int],
+    min_ram_bytes: int = 0,
     gpus: int = 1,
     max_usd_per_download_gb: float = MAX_USD_PER_DOWNLOAD_GB,
     upload_gb: float = 0.0,
@@ -371,6 +372,7 @@ def offer_rule(  # noqa: PLR0913  # why: the rule's eleven terms, each from one 
     return OfferRule(
         gpu_names=frozenset(gpu_names),
         min_gpu_bytes=MappingProxyType(dict(min_gpu_bytes)),
+        min_ram_bytes=min_ram_bytes,
         max_usd=max_usd,
         hours=deadline.hours,
         download_gb=download_gb,

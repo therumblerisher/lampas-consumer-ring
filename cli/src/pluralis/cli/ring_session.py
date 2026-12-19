@@ -181,6 +181,8 @@ class Setup:
     script: str
     stages: Mapping[str, str]
     session: Session
+    expert_offload: bool = False
+    expert_cache_gb: float | None = None
 
 
 def prepared(placed: Placed, run_dir: Path, setup: Setup, vastai: str, *, connects: int | None) -> int:
@@ -201,7 +203,15 @@ def prepared(placed: Placed, run_dir: Path, setup: Setup, vastai: str, *, connec
     # cloud box isn't dropped by that box's firewall to wait out ssh's connect timeout before a readmission
     placed = placed.readmitted(cloud.admit_here(providers).readmit)
     (run_dir / SETUP_FILE).write_text(setup.script, encoding="utf-8")
-    write_plan(gpu_stage.on_gpus(plan_of(placed), home=HOME), run_dir / "plan.json")
+    write_plan(
+        gpu_stage.on_gpus(
+            plan_of(placed),
+            home=HOME,
+            expert_offload=setup.expert_offload,
+            expert_cache_gb=setup.expert_cache_gb,
+        ),
+        run_dir / "plan.json",
+    )
     with progress.step("install") as installed, Threads(len(placed.boxes)) as pool:
         set_each = partial(set_up, run_dir=run_dir, deadline=placed.deadline, providers=providers)
         statuses = dict(zip(placed.boxes, pool.map(set_each, placed.boxes.values()), strict=True))
@@ -274,19 +284,34 @@ def setup_of(args: argparse.Namespace, commit: str) -> tuple[Placed, Setup]:
     `gpu_stage.scripts_of` refuses."""
     placed = placed_ring(args.place_dir.resolve(), models=PROBED if args.probe_only else MODELS)
     draft_length: int | None = args.draft_length
+    expert_offload = bool(getattr(args, "expert_offload", False))
+    expert_cache_gb: float | None = getattr(args, "expert_cache_gb", None)
     if args.probe_only:
         stages: dict[str, str] = {}
         sync = PROBE_SYNC
     else:
         draft_length = served_draft_length(placed.model.model_id, args.draft_length)
-        stages = gpu_stage.scripts_of(placed.model, args.store, draft_length, int(placed.deadline.left_s()))
+        stages = gpu_stage.scripts_of(
+            placed.model,
+            args.store,
+            draft_length,
+            int(placed.deadline.left_s()),
+            expert_offload=expert_offload,
+            expert_cache_gb=expert_cache_gb,
+        )
         sync = gpu_stage.sync_of(stages)
     words = {"@COMMIT@": commit, "@BRANCH@": BUNDLE_BRANCH, "@UV@": UV_VERSION, "@SYNC@": sync}
     script = SETUP_SCRIPT
     for marker, word in words.items():
         script = script.replace(marker, word)
     session = Session(draft_length=draft_length, commit=commit, probe_only=args.probe_only)
-    return placed, Setup(script=script, stages=stages, session=session)
+    return placed, Setup(
+        script=script,
+        stages=stages,
+        session=session,
+        expert_offload=expert_offload,
+        expert_cache_gb=expert_cache_gb,
+    )
 
 
 def set_up_session(args: argparse.Namespace, *, pause_s: float, connects: int) -> int:
