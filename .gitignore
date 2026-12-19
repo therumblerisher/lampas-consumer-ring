@@ -3,6 +3,9 @@
 node/transport/src/pluralis/transport/*.so
 node/transport/src/pluralis/transport/*.pyd
 .venv/
+.venv-bench/
+.bench_build/
+.bench_build_2bit/
 target/
 out/
 dist/

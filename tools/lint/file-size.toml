@@ -89,6 +89,11 @@ max_lines = 620
 reason = "the exact choose's program, its rows and its refusals read one pool in one reading frame; the fills' free cards and each cluster's one place, with the cluster's rows and the refusal that names the rule, took it 20 lines past 600, and moving the trails' timing or the refusals to a module of their own is a structure pull request of its own"
 
 [[exempt]]
+path = "bench_5070_2bit_moe.py"
+max_lines = 1750
+reason = "standalone single-file RTX 5070 2-bit Q2_S64 sm_120a CUDA MoE kernel prototype and cold-L2 comparison harness; roughly half the lines are inline CUDA C++ and pybind11 wrapper source kept together for one-command reproduction"
+
+[[exempt]]
 path = "cli/src/pluralis/cli/placement/grow.py"
 max_lines = 667
 reason = "add and add --fill share this file's admission, rental and settle helpers; add reading vast's offers again for a pick vast refuses as gone, with the set's own picks among that read's offers, and the shortfall read from the run's records, which `up` and `reproduce` rent once an add falls short, took it 22 lines past 600 in one merge of main, its picks and their replacement kept apart from the run's clusters in a read again's map 5 more, and moving the fill round to a module of its own is a structure pull request of its own, and the refreshed listing includes the offer and machine ids before refusals while the add still judges its answering boxes, adding 3 lines, and judging held and newly created boxes on the same cluster map for ordinary adds and saved fills takes 34 more lines"

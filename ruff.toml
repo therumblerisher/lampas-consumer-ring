@@ -115,3 +115,5 @@ ban-relative-imports = "all"
 # The one sink imports logging and structlog. This lifts all of TID251 in that file, so the asyncio.get_event_loop ban
 # is held there by tools/lint/sentinels.py instead.
 "node/telemetry/src/pluralis/telemetry/sink.py" = ["TID251"]
+# Standalone local GPU benchmark scripts print tables, assert numerical parity, and use hardware shape constants.
+"bench_5070_*.py" = ["T201", "S101", "PLR2004"]
