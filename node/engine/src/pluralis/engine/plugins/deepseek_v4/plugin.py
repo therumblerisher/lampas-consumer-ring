@@ -47,6 +47,7 @@ from pluralis.engine.plugins.deepseek_v4.compressor import bind_compressors, bin
 from pluralis.engine.plugins.deepseek_v4.config import (
     CODECS,
     CONFIGS,
+    FP4,
     FP8,
     FP8_WO_A,
     PROMPT_CHUNK_MAX,
@@ -59,6 +60,7 @@ from pluralis.engine.plugins.deepseek_v4.config import (
     runs_fp8_gemms_on_deep_gemm,
 )
 from pluralis.engine.plugins.deepseek_v4.drafter import STEP_FAMILIES, DSparkDrafter
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig, OffloadStageRuntime
 from pluralis.engine.plugins.deepseek_v4.linear import e8m0_activations
 from pluralis.engine.plugins.deepseek_v4.model import StageModel
 from pluralis.engine.plugins.deepseek_v4.moe import fastest_levers
@@ -116,11 +118,14 @@ class DeepSeekV4Plugin:
         *,
         sink: Sink | None = None,
         fp8_wo_a_models: frozenset[str] = FP8_WO_A.value,
+        offload: ExpertOffloadConfig | None = None,
     ) -> None:
         self._folder = checkpoint_folder
         self._checkpoints = checkpoints
         self._sink = sink
         self._fp8_wo_a_models = fp8_wo_a_models
+        self._offload = ExpertOffloadConfig.from_env() if offload is None else offload
+        self._offload_runtime: OffloadStageRuntime | None = None
         # invariant: a process serves one stage, so the plugin keeps the one stage's checkpoint weights it loaded last,
         # which the tail's drafter takes too
         self._loaded: tuple[tuple[str, int, int], CheckpointWeights] | None = None
@@ -223,7 +228,7 @@ class DeepSeekV4Plugin:
         # takes build at load, through the one binding the composition root names too, so no build lands inside a
         # graph capture or on a request
         self.bind_kernels(manifest.model_id, device)
-        levers = fastest_levers(config, device)
+        levers = fastest_levers(config, device, offload=self._offload)
         model = StageModel(
             config,
             stage.layer_start,
@@ -234,7 +239,9 @@ class DeepSeekV4Plugin:
             fp8_attention=fp8_attention,
             prompt_chunk=manifest.profile.prefill_chunk_positions,
             deep_gemm=_runs_deep_gemm(manifest.model_id, device),
+            offload=self._offload,
         )
+        self._offload_runtime = model.offload_runtime
         # why: every step the first slot can meet runs at load, its prompt and verify chunks included, so no frame on
         # it builds a kernel or captures a step inside a plan's deadline
         model.warm(manifest.profile.draft_length)
@@ -273,8 +280,10 @@ class DeepSeekV4Plugin:
             config,
             weights,
             backend,
-            fastest_levers(config, device),
+            fastest_levers(config, device, offload=self._offload),
             fp8_windows=holds_fp8_state(config, device, switch=keeps_attention_state_in_fp8(manifest.model_id)),
+            offload=self._offload,
+            offload_runtime=self._offload_runtime,
         )
         # why: the drafter's kernels compile at load, as the stage's do, and its families run before the report
         drafter.warm()
@@ -336,6 +345,7 @@ class DeepSeekV4Plugin:
                 drafter=drafter,
                 device=device,
                 fp8_wo_a=self._keeps_wo_a_in_fp8(manifest.model_id, device),
+                offload_experts=self._offload.enabled and device.type == "cuda" and config.expert_dtype == FP4,
             )
             self._loaded = (key, weights)
             self._report_load(weights.report)

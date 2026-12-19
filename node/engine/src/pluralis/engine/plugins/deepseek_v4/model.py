@@ -43,8 +43,9 @@ from pluralis.engine.kernels.fused_experts import SharedWorkspace
 from pluralis.engine.plugins.deepseek_v4.attention import Attention, insert_table, rope_table
 from pluralis.engine.plugins.deepseek_v4.block import Block
 from pluralis.engine.plugins.deepseek_v4.config import V4Config
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig, OffloadStageRuntime
 from pluralis.engine.plugins.deepseek_v4.hyper import StreamMix, hc_head
-from pluralis.engine.plugins.deepseek_v4.moe import REFERENCE_LEVERS, ExpertWorkspaces, MoeLevers
+from pluralis.engine.plugins.deepseek_v4.moe import REFERENCE_LEVERS, ExpertWorkspaces, MoeDispatch, MoeLevers
 from pluralis.engine.plugins.deepseek_v4.norm import rms_norm
 from pluralis.engine.plugins.deepseek_v4.slots import (
     Layer,
@@ -233,6 +234,7 @@ class StageModel:
         fp8_attention: bool,
         prompt_chunk: int,
         deep_gemm: bool,
+        offload: ExpertOffloadConfig | None = None,
     ) -> None:
         self._config = config
         self._fp8_attention = fp8_attention
@@ -242,7 +244,23 @@ class StageModel:
         self._layer_start = layer_start
         self._device = backend.device_group()[0]
         layers = range(layer_start, layer_end)
-        workspace = ExpertWorkspaces(fused=SharedWorkspace(), wide=megamoe.SharedWorkspace(prompt_chunk))
+        self._offload_runtime = (
+            OffloadStageRuntime(
+                ExpertOffloadConfig(enabled=True) if offload is None else offload,
+                self._device,
+                hidden=config.dim,
+                inter=config.moe_inter_dim,
+                n_routed_experts=config.n_routed_experts,
+                picks=config.n_activated_experts,
+            )
+            if levers.dispatch is MoeDispatch.OFFLOAD
+            else None
+        )
+        workspace = ExpertWorkspaces(
+            fused=SharedWorkspace(),
+            wide=megamoe.SharedWorkspace(prompt_chunk),
+            offload=self._offload_runtime,
+        )
         self._layers = tuple(
             Layer(
                 index=layer,
@@ -273,6 +291,11 @@ class StageModel:
         # tail gives its tap as the mean of the tail's input streams, and no frame has to carry it
         self._input_tap = is_tail and layer_start > 0 and layer_start - 1 in self._taps
         self._slots = SlotTable()
+
+    @property
+    def offload_runtime(self) -> OffloadStageRuntime | None:
+        """The stage-wide routed-expert offload runtime when `MoeDispatch.OFFLOAD` is active, else None."""
+        return self._offload_runtime
 
     def new_state(self, draft_length: int) -> Slot:
         """A slot for a new session, holding a fresh session's state: a released slot of K = `draft_length` after a
@@ -339,6 +362,8 @@ class StageModel:
         rows = self._rows(len(token_ids), reads.rows(len(token_ids)))
         if not self._verify_chunks:
             self._backend.forward(PER_POSITION, self._run_into, slot, start_position, token_ids, hidden, rows, 0)
+            if self._offload_runtime is not None:
+                self._offload_runtime.finish_round()
             return rows
         frame = slot.draft_length + 1
         for offset, count in prompt_pieces(start_position, len(token_ids), frame, self._prompt_chunk):
@@ -348,6 +373,8 @@ class StageModel:
                 (PER_POSITION, self._run_into) if count == 1 else (_family(count, frame), self._chunk_into)
             )
             self._backend.forward(family, compute, slot, start_position + offset, piece, given, rows, offset)
+        if self._offload_runtime is not None:
+            self._offload_runtime.finish_round()
         return rows
 
     def _make_slot(self, index: int, draft_length: int) -> Slot:
@@ -387,6 +414,8 @@ class StageModel:
     def _run(self, slot: Slot, start_position: int, token_ids: Sequence[int], hidden: Tensor | None) -> StageOutput:
         rows = self._rows(len(token_ids), len(token_ids))
         self._run_into(slot, start_position, token_ids, hidden, rows, 0)
+        if self._offload_runtime is not None:
+            self._offload_runtime.finish_round()
         return rows
 
     def _run_into(
@@ -426,6 +455,8 @@ class StageModel:
         projection a single position takes, or all of them by one projection."""
         count = len(token_ids)
         out = self._chunk_pass(slot, start_position, token_ids, hidden)
+        if self._offload_runtime is not None:
+            self._offload_runtime.finish_round()
         head = self._head
         if head is None:
             _filled(rows.hidden).narrow(0, at, count).copy_(out[0])
@@ -445,6 +476,8 @@ class StageModel:
         row agrees with a decode frame's row within the kernel gate."""
         count = len(token_ids)
         out = self._chunk_pass(slot, start_position, token_ids, hidden)
+        if self._offload_runtime is not None:
+            self._offload_runtime.finish_round()
         head = self._head
         if head is None:
             return StageOutput(hidden=out[0].clone(), logits=None, taps=None)

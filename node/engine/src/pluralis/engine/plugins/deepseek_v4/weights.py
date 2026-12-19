@@ -43,6 +43,7 @@ from pluralis.engine import kernels
 from pluralis.engine.kernels import fused_experts
 from pluralis.engine.kernels.fused_experts import FusedBank
 from pluralis.engine.plugins.deepseek_v4.config import FP4, FP4_BLOCK, FP8, FP8_BLOCK, OVERLAP_RATIO, V4Config
+from pluralis.engine.plugins.deepseek_v4.expert_offload import HostFusedBank
 from pluralis.engine.plugins.stored_forms import bf16_from_fp8
 
 # why: the seeded weights' scale, small enough that the activations of 8 random layers stay finite
@@ -227,6 +228,52 @@ def fused_bank(weights: WeightSource, prefix: str, experts: int) -> FusedBank:
         return weights.fused_bank(prefix)
     bank = expert_bank(weights, prefix, experts)
     return fused_experts.megamoe_layout(bank.w13, bank.w13_scale, bank.w2, bank.w2_scale)
+
+
+def host_fused_bank(weights: WeightSource, prefix: str, experts: int, *, pin_memory: bool = True) -> HostFusedBank:
+    """The routed experts at `prefix` in MegaMoE's layout inside CPU RAM (pinned when `pin_memory` and CUDA is
+    available). Uses an already-banked source in place (preserving host-pinned checkpoint banks without touching VRAM)
+    and stacks non-banked sources one expert at a time directly on CPU."""
+    pin = pin_memory and torch.cuda.is_available()
+
+    def to_host(tensor: Tensor) -> Tensor:
+        cpu = tensor if tensor.device.type == "cpu" else tensor.detach().cpu()
+        cpu = cpu.contiguous()
+        return cpu.pin_memory() if pin and not cpu.is_pinned() else cpu
+
+    if isinstance(weights, BankedSource):
+        bank = weights.fused_bank(prefix)
+        return HostFusedBank(
+            w13=to_host(bank.w13),
+            w13_scale=to_host(bank.w13_scale),
+            w2=to_host(bank.w2),
+            w2_scale=to_host(bank.w2_scale),
+        )
+
+    def stacked_cpu(kinds: tuple[str, ...], part: str) -> Tensor:
+        rows = [
+            torch.cat(
+                [
+                    weights.tensor(f"{prefix}experts.{expert}.{kind}.{part}").detach().cpu().view(torch.uint8)
+                    for kind in kinds
+                ]
+            )
+            for expert in range(experts)
+        ]
+        return torch.stack(rows)
+
+    bank = fused_experts.megamoe_layout(
+        stacked_cpu(GATE_AND_UP, "weight"),
+        stacked_cpu(GATE_AND_UP, "scale"),
+        stacked_cpu(DOWN, "weight"),
+        stacked_cpu(DOWN, "scale"),
+    )
+    return HostFusedBank(
+        w13=to_host(bank.w13),
+        w13_scale=to_host(bank.w13_scale),
+        w2=to_host(bank.w2),
+        w2_scale=to_host(bank.w2_scale),
+    )
 
 
 class UnknownWeightError(KeyError):

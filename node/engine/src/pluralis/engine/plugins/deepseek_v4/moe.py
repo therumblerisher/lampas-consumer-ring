@@ -63,9 +63,14 @@ from pluralis.engine.kernels.binding import KernelMismatchError
 from pluralis.engine.kernels.fused_experts import FusedBank, Recipe, SharedWorkspace, Workspace
 from pluralis.engine.kernels.reference import FP8_AMAX_FLOOR
 from pluralis.engine.plugins.deepseek_v4.config import FLASH_0731, FP4, PRO_0813, PROMPT_CHUNK_MAX, V4Config
+from pluralis.engine.plugins.deepseek_v4.expert_offload import (
+    ExpertOffloadConfig,
+    HostFusedBank,
+    OffloadStageRuntime,
+)
 from pluralis.engine.plugins.deepseek_v4.linear import SCALE_DTYPES, load_joined, load_linear, quantise_activations
 from pluralis.engine.plugins.deepseek_v4.state import frame_rows
-from pluralis.engine.plugins.deepseek_v4.weights import GATE_AND_UP, WeightSource, fused_bank
+from pluralis.engine.plugins.deepseek_v4.weights import GATE_AND_UP, WeightSource, fused_bank, host_fused_bank
 
 CUDA: Final = "cuda"
 # why: the reference's dispatch reports under the family the stage's steps have always named it by
@@ -111,6 +116,7 @@ class MoeDispatch(StrEnum):
 
     LOOP = "loop"
     GROUPED = "grouped"
+    OFFLOAD = "offload"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -134,18 +140,22 @@ class MoeLevers:
             case MoeDispatch.GROUPED:
                 wide = f"-{MEGAMOE}" if self.megamoe else ""
                 return f"{LOOP_FAMILY}-{self.dispatch.value}-{FUSED}{wide}{IN_GRAPH if self.in_graph else ''}"
+            case MoeDispatch.OFFLOAD:
+                return f"{LOOP_FAMILY}-{self.dispatch.value}-{FUSED}"
 
 
 REFERENCE_LEVERS: Final = MoeLevers()
 
 
-def fastest_levers(config: V4Config, device: torch.device) -> MoeLevers:
+def fastest_levers(config: V4Config, device: torch.device, *, offload: ExpertOffloadConfig | None = None) -> MoeLevers:
     """The fastest levers `config`'s experts can take on `device`: on a CUDA device and fp4 experts, the grouped
-    dispatch inside the step's graph, on the fused kernel and on MegaMoE at frames of 32 rows or more; elsewhere the
-    loop. Derived from the experts' format and the device alone, so a card or a shape a kernel refuses stops the stage
-    at its bind instead of serving another kernel."""
+    dispatch inside the step's graph, on the fused kernel and on MegaMoE at frames of 32 rows or more (or the offload
+    dispatch when `offload` is enabled); elsewhere the loop. Derived from the experts' format and the device alone, so
+    a card or a shape a kernel refuses stops the stage at its bind instead of serving another kernel."""
     if device.type != CUDA or config.expert_dtype != FP4:
         return REFERENCE_LEVERS
+    if offload is not None and offload.enabled:
+        return MoeLevers(dispatch=MoeDispatch.OFFLOAD, in_graph=False, megamoe=False)
     return MoeLevers(dispatch=MoeDispatch.GROUPED, in_graph=True, megamoe=True)
 
 
@@ -276,12 +286,14 @@ def swiglu(gate: Tensor, up: Tensor, weights: Tensor | None, limit: float) -> Te
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExpertWorkspaces:
-    """The workspaces a stage's mixture-of-experts layers share on the grouped dispatch: the fused kernel's (`fused`),
-    and on the `megamoe` lever MegaMoE's for frames of 32 rows or more (`wide`), of the stage's prompt chunk's rows,
-    None where the stage runs no frame that wide (DSpark's blocks)."""
+    """The workspaces a stage's mixture-of-experts layers share on the grouped or offload dispatch: the fused kernel's
+    (`fused`), on the `megamoe` lever MegaMoE's for frames of 32 rows or more (`wide`), of the stage's prompt chunk's
+    rows, None where the stage runs no frame that wide (DSpark's blocks), and on the `offload` dispatch the stage-wide
+    `OffloadStageRuntime` (`offload`)."""
 
     fused: SharedWorkspace
     wide: megamoe.SharedWorkspace | None
+    offload: OffloadStageRuntime | None = None
 
 
 class MoE:
@@ -305,6 +317,7 @@ class MoE:
         deep_gemm: bool,
         workspace: ExpertWorkspaces,
     ) -> None:
+        self._layer = layer
         self._dim = config.dim
         self._topk = config.n_activated_experts
         self._route_scale = config.route_scale
@@ -319,11 +332,11 @@ class MoE:
         hashed = layer < config.n_hash_layers
         self._expert_ids = weights.tensor(f"{prefix}gate.tid2eid") if hashed else None
         self._bias = None if hashed else weights.tensor(f"{prefix}gate.bias")
-        # why: the grouped dispatch reads its experts from the bank alone, which its bind rewrites in place, so the
-        # row-major views of each expert are built only for the dispatches that run them
+        # why: the grouped and offload dispatches read their experts from the bank alone, which bind rewrites in place,
+        # so the row-major views of each expert are built only for the loop dispatch
         self._experts: tuple[Expert, ...] = (
             ()
-            if levers.dispatch is MoeDispatch.GROUPED
+            if levers.dispatch in {MoeDispatch.GROUPED, MoeDispatch.OFFLOAD}
             else tuple(
                 Expert(config, weights, f"{prefix}experts.{expert}.", joined=False, deep_gemm=deep_gemm)
                 for expert in range(config.n_routed_experts)
@@ -335,6 +348,11 @@ class MoE:
         self._fused = (
             self._bind(config, weights, prefix, layer, workspace.fused)
             if levers.dispatch is MoeDispatch.GROUPED
+            else None
+        )
+        self._offload = (
+            self._bind_offload(config, weights, prefix, layer, workspace)
+            if levers.dispatch is MoeDispatch.OFFLOAD
             else None
         )
         wide = workspace.wide
@@ -371,6 +389,30 @@ class MoE:
         bank = fused_bank(weights, prefix, experts)
         return bank, workspace.take(bank, recipe(config), widest, picks)
 
+    def _bind_offload(
+        self, config: V4Config, weights: WeightSource, prefix: str, layer: int, workspace: ExpertWorkspaces
+    ) -> tuple[HostFusedBank, Workspace, OffloadStageRuntime]:
+        """Bind `fused_experts` and load the layer's FP4 routed experts into a pinned host bank for offload."""
+        if config.expert_dtype != FP4:
+            detail = (
+                f"layer {layer}'s experts are {config.expert_dtype or config.dtype}; the offload dispatch reads fp4"
+            )
+            raise KernelMismatchError(detail)
+        if self._expert_ids is not None and _repeats_an_expert(self._expert_ids):
+            detail = (
+                f"layer {layer}'s expert table names one expert twice in a row, which the reference leaves undefined"
+            )
+            raise KernelMismatchError(detail)
+        runtime = workspace.offload
+        if runtime is None:
+            detail = f"layer {layer}'s offload dispatch requires an OffloadStageRuntime in ExpertWorkspaces.offload"
+            raise KernelMismatchError(detail)
+        experts, picks, widest = config.n_routed_experts, config.n_activated_experts, widest_frame(config)
+        fused_experts.bind(experts, config.dim, config.moe_inter_dim, picks, widest, self._gate.device, layer=layer)
+        bank = host_fused_bank(weights, prefix, experts, pin_memory=self._gate.device.type == CUDA)
+        space = workspace.fused.take(runtime.staging_bank, recipe(config), widest, picks)
+        return bank, space, runtime
+
     def _bind_megamoe_on_device(
         self, config: V4Config, layer: int, bank: FusedBank, wide: megamoe.SharedWorkspace
     ) -> tuple[megamoe.Bank, megamoe.Workspace]:
@@ -401,9 +443,11 @@ class MoE:
     def forward(self, x: Tensor, token_ids: Tensor) -> Tensor:
         """The layer's feed-forward output for x [b, s, dim], every row routed by its own scores or token id, the gate
         and the shared expert one call over all the rows, as the reference runs a block, for a stage's frame of rows
-        and DSpark's drafter alike. The grouped dispatch keeps those two calls; the loop dispatch runs `_mixed`."""
+        and DSpark's drafter alike. The grouped and offload dispatches keep those two calls; the loop runs `_mixed`."""
         if self._levers.dispatch is MoeDispatch.GROUPED:
             return self._grouped(x, token_ids, self._route, Expert.forward)
+        if self._levers.dispatch is MoeDispatch.OFFLOAD:
+            return self._offloaded(x, token_ids, self._route, Expert.forward)
         return self._mixed(x, token_ids, self._route, Expert.forward)
 
     def _mixed(
@@ -451,6 +495,27 @@ class MoE:
         # why: each routed sum is a view of a stage's workspace, which the next layer's call overwrites, so the shared
         # expert's add lands in it before the bf16 rounding copies it out
         y = self._routed_sum_on_device(x, weights, indices, self._fused)
+        y += shared(self._shared, x, None)
+        return y.type_as(x).view(shape)
+
+    def _offloaded(
+        self,
+        x: Tensor,
+        token_ids: Tensor,
+        route: Callable[[Tensor, Tensor], tuple[Tensor, Tensor]],
+        shared: Callable[[Expert, Tensor, Tensor | None], Tensor],
+    ) -> Tensor:
+        """Stage touched routed experts through the stage LRU cache and double-buffered VRAM banks, run
+        `fused_experts.routed_sum`, and add the shared expert output."""
+        if self._offload is None:
+            detail = "the offload dispatch ran on a mixture of experts built without its host bank"
+            raise KernelMismatchError(detail)
+        host_bank, space, runtime = self._offload
+        shape = x.size()
+        x = x.view(-1, self._dim)
+        weights, indices = route(x, token_ids.flatten())
+        values, scales = quantise_activations(x, round_scale=self._round_scale, scale_dtype=self._scale_dtype)
+        y = runtime.routed_sum(self._layer, values, scales, indices, weights, host_bank, space)
         y += shared(self._shared, x, None)
         return y.type_as(x).view(shape)
 

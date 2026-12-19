@@ -61,9 +61,10 @@ from pluralis.engine.kernels.fused_experts import SharedWorkspace
 from pluralis.engine.plugins.deepseek_v4.attention import Bf16Reader, OutputLatent, rope_table
 from pluralis.engine.plugins.deepseek_v4.block import Block
 from pluralis.engine.plugins.deepseek_v4.config import KV_QUANT_BLOCK, V4Config
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig, OffloadStageRuntime
 from pluralis.engine.plugins.deepseek_v4.linear import Linear, load_joined, load_linear
 from pluralis.engine.plugins.deepseek_v4.model import WARM_TOKEN, OutputHead, output_head
-from pluralis.engine.plugins.deepseek_v4.moe import REFERENCE_LEVERS, ExpertWorkspaces, MoeLevers
+from pluralis.engine.plugins.deepseek_v4.moe import REFERENCE_LEVERS, ExpertWorkspaces, MoeDispatch, MoeLevers
 from pluralis.engine.plugins.deepseek_v4.norm import rms_norm
 from pluralis.engine.plugins.deepseek_v4.weights import LATENTS, WeightSource
 from pluralis.engine.ports import ExecutionBackendPort, GraphVariant, StateDescriptor
@@ -300,7 +301,7 @@ class DSparkDrafter:
     mixture of experts inside a graph, a slot's two steps are graph steps, which a capturing backend captures at the
     slot's first commit and draft; on any other levers they run inline."""
 
-    def __init__(
+    def __init__(  # why: model config, weights, backend, levers, attention state, and offload options
         self,
         config: V4Config,
         weights: WeightSource,
@@ -308,6 +309,8 @@ class DSparkDrafter:
         levers: MoeLevers = REFERENCE_LEVERS,
         *,
         fp8_windows: bool = False,
+        offload: ExpertOffloadConfig | None = None,
+        offload_runtime: OffloadStageRuntime | None = None,
     ) -> None:
         self._config = config
         self._fp8_windows = fp8_windows
@@ -319,9 +322,25 @@ class DSparkDrafter:
         stages = config.n_mtp_layers
         last = f"mtp.{stages - 1}."
         block, window = config.dspark_block_size, config.window_size
+        self._offload_runtime = (
+            offload_runtime
+            if offload_runtime is not None
+            else (
+                OffloadStageRuntime(
+                    ExpertOffloadConfig(enabled=True) if offload is None else offload,
+                    device,
+                    hidden=config.dim,
+                    inter=config.moe_inter_dim,
+                    n_routed_experts=config.n_routed_experts,
+                    picks=config.n_activated_experts,
+                )
+                if levers.dispatch is MoeDispatch.OFFLOAD
+                else None
+            )
+        )
         # why: the drafter's blocks run one at a time after the stage's step, and hold one workspace of their own; a
         # block runs `dspark_block_size` positions, fewer than MegaMoE's 32 rows, so it holds none of MegaMoE's
-        workspace = ExpertWorkspaces(fused=SharedWorkspace(), wide=None)
+        workspace = ExpertWorkspaces(fused=SharedWorkspace(), wide=None, offload=self._offload_runtime)
         self._passes = _Passes(
             layers=tuple(
                 _DraftLayer(
@@ -510,6 +529,8 @@ class DSparkDrafter:
         slot.position.fill_(anchor_position)
         slot.token.fill_(anchor_token)
         self._run(slot.draft)
+        if self._offload_runtime is not None:
+            self._offload_runtime.finish_round()
         logits = slot.logits
         drafts: list[Tensor] = []
         # why: each slot's Markov bias reads the draft before it as a device index, so no slot waits for the host

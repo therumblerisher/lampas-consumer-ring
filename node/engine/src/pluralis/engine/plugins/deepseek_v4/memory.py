@@ -63,6 +63,7 @@ the same with either state but its peak reserved bytes 40 to 44 MiB higher with 
 """
 
 import math
+import re
 from typing import Final
 
 import torch
@@ -70,13 +71,16 @@ import torch
 from pluralis.engine.kernels import deep_gemm_fp8, expert_gate, norm_rope_insert
 from pluralis.engine.kernels.reference import E8M0_PER_WORD
 from pluralis.engine.plugins.deepseek_v4.checkpoint_weights import stage_tensors
-from pluralis.engine.plugins.deepseek_v4.config import FP8_BLOCK, V4Config
+from pluralis.engine.plugins.deepseek_v4.config import FP4, FP8_BLOCK, V4Config
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig, expert_bytes_for
 from pluralis.engine.plugins.deepseek_v4.slots import buffer_descriptors, frame_descriptors
 from pluralis.engine.plugins.deepseek_v4.state import fits_fp8_state, frame_rows, layer_descriptors
 from pluralis.engine.plugins.deepseek_v4.weights import StoredPart, StoredSpec, layer_fp8_gemms, weight_specs
 from pluralis.engine.plugins.memory import StageMemory
 
 BF16_BYTES: Final = 2
+# why: a routed expert's tensors belong to `layers.<n>.ffn.experts.<e>.` or `mtp.<n>.ffn.experts.<e>.`
+_ROUTED_EXPERT: Final = re.compile(r"(?:layers|mtp)\.\d+\.ffn\.experts\.\d+\.")
 # why: a gate that scores in fp32 converts its weight once at load, and the stage's weights keep the bf16 tensor it
 # came from, so that gate is on the device twice
 GATE_SUFFIX: Final = ".ffn.gate.weight"
@@ -87,7 +91,7 @@ TABLE_SUFFIX: Final = ".ffn.gate.tid2eid"
 WO_A_SCALE_SUFFIX: Final = ".attn.wo_a.scale"
 
 
-def stage_memory(
+def stage_memory(  # noqa: PLR0913  # why: config, cut, draft/chunk widths, precision switches, and optional offload
     config: V4Config,
     layers: range,
     draft_length: int,
@@ -96,6 +100,7 @@ def stage_memory(
     fp8_wo_a: bool,
     deep_gemm: bool,
     fp8_attention: bool,
+    offload: ExpertOffloadConfig | None = None,
 ) -> StageMemory:
     """The bytes the CUDA stage of `config` holding `layers` keeps on its device, the tail with DSpark's weights: its
     tensors as its parameters take them, each `wo_a` in fp8 when `fp8_wo_a`, for a model `config.FP8_WO_A` names
@@ -104,17 +109,25 @@ def stage_memory(
     DSpark's left on DeepSeek's GEMM (`weights.layer_fp8_gemms`), and one session's slot at K = `draft_length` and
     prompt chunks of `prompt_chunk` positions, its state and its buffers, each layer's attention rows in fp8 pages
     where `fp8_attention`, for a model `config.FP8_ATTENTION_STATE` names (`config.keeps_attention_state_in_fp8`),
-    and its shape serves (`state.fits_fp8_state`)."""
+    and its shape serves (`state.fits_fp8_state`). When `offload` is enabled for an fp4-expert configuration, routed
+    expert tensors are accounted in `host_weight_bytes` while GPU `weight_bytes` adds double-buffered staging and any
+    explicitly sized VRAM LRU cache."""
     specs = weight_specs(config, fp8_wo_a=fp8_wo_a)
     gemms = layer_fp8_gemms(config) if deep_gemm else {}
     sglang_gate = expert_gate.measured_shape(config.n_routed_experts, config.dim, config.n_activated_experts)
+    offload_active = offload is not None and offload.enabled and config.expert_dtype == FP4
     weight_bytes = 0
+    host_weight_bytes = 0
     for name in stage_tensors(config, layers, drafter=layers.stop == config.n_layers, fp8_wo_a=fp8_wo_a):
         spec = specs[name]
         if isinstance(spec, StoredSpec) and spec.part is StoredPart.FP8_AS_BF16:
-            weight_bytes += spec.projection[0] * spec.projection[1] * BF16_BYTES
+            tensor_bytes = spec.projection[0] * spec.projection[1] * BF16_BYTES
         else:
-            weight_bytes += math.prod(spec.shape) * spec.dtype.itemsize
+            tensor_bytes = math.prod(spec.shape) * spec.dtype.itemsize
+        if offload_active and _ROUTED_EXPERT.match(name) is not None:
+            host_weight_bytes += tensor_bytes
+            continue
+        weight_bytes += tensor_bytes
         if name.endswith(GATE_SUFFIX) and (not sglang_gate or name.removesuffix(GATE_SUFFIX) + TABLE_SUFFIX in specs):
             weight_bytes += math.prod(spec.shape) * torch.float32.itemsize
         if isinstance(spec, StoredSpec) and name.endswith(WO_A_SCALE_SUFFIX):
@@ -122,6 +135,12 @@ def stage_memory(
             weight_bytes += rows * -(-cols // (FP8_BLOCK * E8M0_PER_WORD)) * torch.int32.itemsize
         if isinstance(spec, StoredSpec) and gemms.get(name) in deep_gemm_fp8.SERVED:
             weight_bytes += deep_gemm_fp8.weight_scale_bytes(*spec.projection)
+    if offload_active and offload is not None:
+        per_expert = expert_bytes_for(config.dim, config.moe_inter_dim)
+        staging = offload.resolved_staging_slots(config.n_routed_experts)
+        explicit_cache = offload.explicit_cache_slots(per_expert)
+        cache_slots = 0 if explicit_cache is None else explicit_cache
+        weight_bytes += (2 * staging + cache_slots) * per_expert
     if norm_rope_insert.measured_shape(config.q_lora_rank, config.n_heads, config.head_dim, config.rope_head_dim):
         kinds = {bool(config.compress_ratios[layer]) for layer in layers}
         weight_bytes += len(kinds) * config.max_positions * config.rope_head_dim * torch.float32.itemsize
@@ -137,4 +156,4 @@ def stage_memory(
         ),
     )
     session_bytes = sum(math.prod(descriptor.shape) * descriptor.dtype.itemsize for descriptor in descriptors)
-    return StageMemory(weight_bytes=weight_bytes, session_bytes=session_bytes)
+    return StageMemory(weight_bytes=weight_bytes, session_bytes=session_bytes, host_weight_bytes=host_weight_bytes)

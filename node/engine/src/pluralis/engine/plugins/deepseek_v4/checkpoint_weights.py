@@ -48,6 +48,7 @@ from pluralis.engine.plugins.checkpoint import (
     read_weight_map,
 )
 from pluralis.engine.plugins.deepseek_v4.config import FP4, FP4_BLOCK, FP8_BLOCK, V4Config
+from pluralis.engine.plugins.deepseek_v4.expert_offload import HostFusedBank
 from pluralis.engine.plugins.deepseek_v4.weights import (
     DOWN,
     E2M1_X2,
@@ -181,6 +182,24 @@ class CheckpointWeights:
             self._repacked[prefix] = fused_experts.megamoe_layout(bank.w13, bank.w13_scale, bank.w2, bank.w2_scale)
         return self._repacked[prefix]
 
+    def host_fused_bank(self, prefix: str, *, pin_memory: bool = True) -> HostFusedBank:
+        """The bank at `prefix` in MegaMoE layout in host RAM (pinned when requested and CUDA is available), preserving
+        in-place pinned storage when loaded with `offload_experts=True`."""
+        bank = self.fused_bank(prefix)
+        pin = pin_memory and torch.cuda.is_available()
+
+        def host_tensor(tensor: Tensor) -> Tensor:
+            cpu = tensor if tensor.device.type == "cpu" else tensor.detach().cpu()
+            cpu = cpu.contiguous()
+            return cpu.pin_memory() if pin and not cpu.is_pinned() else cpu
+
+        return HostFusedBank(
+            w13=host_tensor(bank.w13),
+            w13_scale=host_tensor(bank.w13_scale),
+            w2=host_tensor(bank.w2),
+            w2_scale=host_tensor(bank.w2_scale),
+        )
+
 
 def stage_tensors(config: V4Config, layers: range, *, drafter: bool, fp8_wo_a: bool = False) -> frozenset[str]:
     """The model's tensor names a stage holding `layers` holds: its layers', the embedding on the head (from layer 0),
@@ -209,7 +228,7 @@ def stored_tensors(specs: Mapping[str, Spec], names: Collection[str]) -> frozens
     return frozenset(names) | {_scale_name(spec) for spec in fp8}
 
 
-def load_stage_weights(
+def load_stage_weights(  # noqa: PLR0913  # why: stage config, checkpoint, layers, device, format and offload flags
     config: V4Config,
     checkpoint: Checkpoint,
     folder: Path,
@@ -218,20 +237,31 @@ def load_stage_weights(
     drafter: bool,
     device: torch.device,
     fp8_wo_a: bool,
+    offload_experts: bool = False,
     **settings: Unpack[LoadSettings],
 ) -> CheckpointWeights:
     """The weights of the stage holding `layers`, and DSpark's with `drafter`, from the checkpoint in `folder`. Each
     file the pinned index names for one of its tensors is read once and held to its pin, and each tensor is then turned
     into its parameter by DeepSeek's rules, with `wo_a` kept in fp8 under `fp8_wo_a` (`weights.weight_specs`), which a
-    CUDA stage of a model `config.FP8_WO_A` names takes (`config.keeps_wo_a_in_fp8`). A tensor the index places in no
-    file is refused by name before any shard is read. `settings` go to the loader (`checkpoint.load_tensors`)."""
+    CUDA stage of a model `config.FP8_WO_A` names takes (`config.keeps_wo_a_in_fp8`). When `offload_experts` is set,
+    FP4 routed-expert banks are allocated directly in pinned CPU RAM while non-routed tensors remain on `device`.
+    A tensor the index places in no file is refused by name before any shard is read. `settings` go to the loader
+    (`checkpoint.load_tensors`)."""
     specs = weight_specs(config, fp8_wo_a=fp8_wo_a)
     names = stage_tensors(config, layers, drafter=drafter, fp8_wo_a=fp8_wo_a)
     stored = stored_tensors(specs, names)
     files = stage_files(checkpoint, read_weight_map(folder, checkpoint), stored)
-    banks, in_banks = _banks(config, names, device)
+    banks, in_banks = _banks(config, names, device, offload_experts=offload_experts)
     joined, in_joined = _joined(specs, names, device)
-    loaded = load_tensors(folder, files, stored, device, placed=in_banks | in_joined, **settings)
+    loaded = load_tensors(
+        folder,
+        files,
+        stored,
+        device,
+        placed=in_banks | in_joined,
+        allow_host_placed=offload_experts,
+        **settings,
+    )
     report, held = loaded.report, dict(loaded.tensors)
     # why: `held` keeps the only reference to each stored tensor, so the loop below frees each one it drops
     del loaded
@@ -250,22 +280,24 @@ def load_stage_weights(
 
 
 def _banks(
-    config: V4Config, names: Collection[str], device: torch.device
+    config: V4Config, names: Collection[str], device: torch.device, *, offload_experts: bool = False
 ) -> tuple[dict[str, ExpertBank], dict[str, Tensor]]:
     """An empty bank for each mixture of experts among `names` whose experts are fp4, allocated as bytes on `device`
-    since torch has no fill for fp4, and where each expert tensor's bytes go in it: w1 then w3 in each expert's rows
-    of `w13`, w2 in `w2`, the scales likewise."""
+    (or in pinned host RAM when `offload_experts` is set) since torch has no fill for fp4, and where each expert
+    tensor's bytes go in it: w1 then w3 in each expert's rows of `w13`, w2 in `w2`, the scales likewise."""
     if config.expert_dtype != FP4:
         return {}, {}
     width, inter, experts = config.dim, config.moe_inter_dim, config.n_routed_experts
     shapes = {"w13": (2 * inter, width), "w2": (width, inter)}
+    bank_device = torch.device("cpu") if offload_experts else device
+    pin = offload_experts and torch.cuda.is_available()
     banks: dict[str, ExpertBank] = {}
     placed: dict[str, Tensor] = {}
     for moe in sorted({found["moe"] for name in names if (found := _ROUTED.match(name))}):
         raw = {
             key: (
-                torch.empty(experts, rows, cols // 2, dtype=torch.uint8, device=device),
-                torch.empty(experts, rows, cols // FP4_BLOCK, dtype=torch.uint8, device=device),
+                torch.empty(experts, rows, cols // 2, dtype=torch.uint8, device=bank_device, pin_memory=pin),
+                torch.empty(experts, rows, cols // FP4_BLOCK, dtype=torch.uint8, device=bank_device, pin_memory=pin),
             )
             for key, (rows, cols) in shapes.items()
         }

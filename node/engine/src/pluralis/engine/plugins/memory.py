@@ -30,11 +30,18 @@ from types import MappingProxyType
 from typing import Final
 
 from pluralis.engine.plugins.deepseek_v4.config import FLASH_0731_ID, PRO_0813_ID
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig
 from pluralis.engine.plugins.qwen3_5.config import QWEN38_27B_ID
 
 # units: bytes. why: a drift margin of at least 0.3 GB, above the 265 MiB of plan-versus-measured drift FreeToken
 # observed
 DRIFT_MARGIN_BYTES: Final = 300_000_000
+# units: bytes. why: 64 GiB minimum host RAM to hold a V4 Flash stage's offloaded FP4 routed experts (~57.4 GiB max)
+MIN_OFFLOAD_HOST_RAM_BYTES: Final = 64 * 2**30
+# units: bytes. why: 1.5 GiB consumer-GPU VRAM headroom for CUDA context, workspaces, and offload allocator drift
+OFFLOAD_HEADROOM_BYTES: Final = int(1.5 * 2**30)
+# units: bytes. why: 4 GiB host RAM reserve for OS, Python process, and pinned checkpoint reader buffers
+OFFLOAD_HOST_RAM_HEADROOM_BYTES: Final = 4 * 2**30
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -111,14 +118,83 @@ HEADROOMS: Final[Mapping[tuple[str, str], MeasuredHeadroom]] = MappingProxyType(
 class StageMemory:
     """The bytes a stage keeps on its device beside its card's headroom, as its model's plugin declares them
     (`registry.stage_memory`): its weights, each tensor as its parameter takes it, the last stage's with its drafter's,
-    and one session's state at a draft length."""
+    one session's state at a draft length, and any weights offloaded to host RAM (`host_weight_bytes`)."""
 
     weight_bytes: int
     session_bytes: int
+    host_weight_bytes: int = 0
 
     def holding(self, sessions: int) -> int:
         """The bytes the stage keeps while it serves `sessions` sessions: its weights and their states."""
         return self.weight_bytes + sessions * self.session_bytes
+
+
+class OffloadAdmissionError(ValueError):
+    """A GPU or host lacks the VRAM or host RAM needed to run a stage with routed-expert RAM offloading."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OffloadAdmission:
+    """Admitted GPU and host RAM budget for an offloaded stage on a consumer GPU."""
+
+    card: str
+    required_gpu_bytes: int
+    available_cache_bytes: int
+    required_host_bytes: int
+
+
+def check_offload_admission(
+    card: str,
+    gpu_bytes: int,
+    host_ram_bytes: int,
+    stage_mem: StageMemory,
+    *,
+    sessions: int,
+    offload: ExpertOffloadConfig,
+) -> OffloadAdmission:
+    """Admit a GPU and host for opt-in routed-expert RAM offloading, or raise `OffloadAdmissionError` naming why not.
+
+    Requires at least `MIN_OFFLOAD_HOST_RAM_BYTES` (64 GiB) of host RAM, enough host RAM for
+    `stage_mem.host_weight_bytes` plus `OFFLOAD_HOST_RAM_HEADROOM_BYTES`, and enough GPU VRAM for
+    `stage_mem.holding(sessions)` plus `max(OFFLOAD_HEADROOM_BYTES, reserve_vram_gb)`.
+    """
+    if not offload.enabled:
+        detail = f"{card}: routed-expert offload is disabled; use measured_headroom for VRAM-resident admission"
+        raise OffloadAdmissionError(detail)
+    if sessions < 0 or gpu_bytes <= 0 or host_ram_bytes <= 0:
+        detail = (
+            f"{card}: invalid admission bounds (gpu_bytes={gpu_bytes}, host_ram_bytes={host_ram_bytes}, "
+            f"sessions={sessions})"
+        )
+        raise OffloadAdmissionError(detail)
+    if host_ram_bytes < MIN_OFFLOAD_HOST_RAM_BYTES:
+        detail = (
+            f"{card}: host RAM {host_ram_bytes / 2**30:.1f} GiB is below the "
+            f"{MIN_OFFLOAD_HOST_RAM_BYTES // 2**30} GiB minimum for routed-expert offloading"
+        )
+        raise OffloadAdmissionError(detail)
+    required_host = max(MIN_OFFLOAD_HOST_RAM_BYTES, stage_mem.host_weight_bytes + OFFLOAD_HOST_RAM_HEADROOM_BYTES)
+    if host_ram_bytes < required_host:
+        detail = (
+            f"{card}: host RAM {host_ram_bytes / 2**30:.1f} GiB cannot hold "
+            f"{stage_mem.host_weight_bytes / 2**30:.1f} GiB of offloaded experts plus "
+            f"{OFFLOAD_HOST_RAM_HEADROOM_BYTES / 2**30:.1f} GiB host headroom"
+        )
+        raise OffloadAdmissionError(detail)
+    headroom = max(OFFLOAD_HEADROOM_BYTES, int(offload.reserve_vram_gb * 2**30))
+    required_gpu = stage_mem.holding(sessions) + headroom
+    if gpu_bytes < required_gpu:
+        detail = (
+            f"{card}: VRAM {gpu_bytes / 2**30:.2f} GiB is below the {required_gpu / 2**30:.2f} GiB needed "
+            f"for offloaded stage weights, {sessions} session(s), and headroom"
+        )
+        raise OffloadAdmissionError(detail)
+    return OffloadAdmission(
+        card=card,
+        required_gpu_bytes=required_gpu,
+        available_cache_bytes=gpu_bytes - required_gpu,
+        required_host_bytes=required_host,
+    )
 
 
 class UnmeasuredHeadroomError(LookupError):

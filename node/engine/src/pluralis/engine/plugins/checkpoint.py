@@ -295,18 +295,15 @@ def load_tensors(  # noqa: PLR0913  # why: the files, what they hold and where i
     *,
     skipped: Collection[str] = frozenset(),
     placed: Mapping[str, Tensor] = MappingProxyType({}),
+    allow_host_placed: bool = False,
     chunk_bytes: int = CHUNK_BYTES,
     files_at_once: int | None = None,
 ) -> LoadedTensors:
     """Exactly the tensors `names` from `files` in `folder`, on `device`, once every file's size and SHA-256 match its
-    pinned ones. The files may also hold the tensors `skipped`, read and hashed with their file and copied nowhere; a
-    name in both sets is taken, into its bytes in `placed` when it has some there (`placement.target`). A pickle or
-    other non-safetensors file, a missing file, a size or digest that differs, a malformed header, a tensor in neither
-    set or held by two files, a name no file holds, and a file the device has no room for are each refused by name.
-    `chunk_bytes` is the size of each read and buffer. K files are read at once, the smallest of the file count, the
-    usable CPUs less one and `MAX_FILES_AT_ONCE`, at least 1, or of the file count and `files_at_once`, at least 1,
-    when given; a host that cannot pin the K-th file's two buffers, all pinned before any data is read, lowers K, and
-    one that cannot pin one file's is refused. Unverified: a lower K, which no lane can force."""
+    pinned ones. Skipped tensors are read and hashed with their file and copied nowhere; a name in both sets is taken,
+    into its bytes in `placed` when given (`placement.target`, allowing CPU-placed buffers when `allow_host_placed`).
+    Non-safetensors, missing, mismatched, malformed, unexpected, duplicated, or over-budget files are refused by name.
+    K files are read at once, lowered if the host cannot pin the K-th lane's two `chunk_bytes` buffers."""
     started = time.perf_counter_ns()
     for pinned in files:
         _check_file_name(pinned.name)
@@ -319,7 +316,7 @@ def load_tensors(  # noqa: PLR0913  # why: the files, what they hold and where i
         largest = max((item.pinned.size_bytes - item.header.data_start for item in opened), default=0)
         planned = max(1, min(len(files), bound)) if files else 0
         lanes = _lanes(planned, max(1, min(chunk_bytes, largest)), pinned=device.type == "cuda", stack=stack)
-        streamed = _stream_files(opened, taken(wanted, placed), lanes, device, stack)
+        streamed = _stream_files(opened, taken(wanted, placed), lanes, device, stack, allow_host_placed)
     spans = {span.name: span for item in opened for span in item.header.tensors}
     tensors = {
         name: tensor.view(TORCH_DTYPES[spans[name].dtype]).view(spans[name].shape)
@@ -445,19 +442,21 @@ def _ring(slot_bytes: int, *, pinned: bool, required: bool) -> tuple[_Slot, ...]
     return slots
 
 
-def _stream_files(
-    opened: Sequence[_OpenFile], wanted: Taken, lanes: Sequence[_Lane], device: torch.device, stack: ExitStack
+def _stream_files(  # why: opened files, placement map, lanes, device, cleanup stack, and host flag
+    opened: Sequence[_OpenFile],
+    wanted: Taken,
+    lanes: Sequence[_Lane],
+    device: torch.device,
+    stack: ExitStack,
+    allow_host_placed: bool,
 ) -> list[_Streamed]:
-    """Every file streamed by one `checkpoint-worker` thread per lane, each taking the next file no worker started;
-    the first failure stops the queue and the other workers at their next chunk and is raised once all have returned.
-    `stack` joins the workers, then the lanes' `checkpoint-reader` threads, then closes the descriptors. No wait has a
-    timeout of its own: each waits on reads of local files bounded by their pinned sizes."""
+    """Stream files across worker lanes; the first failure stops the queue and is raised once workers return."""
     if not lanes:
         return []
     queue = _Queue(opened)
     workers = stack.enter_context(ThreadPoolExecutor(max_workers=len(lanes), thread_name_prefix="checkpoint-worker"))
     stack.callback(queue.stop.set)
-    futures = [workers.submit(_work, queue, lane, wanted, device) for lane in lanes]
+    futures = [workers.submit(_work, queue, lane, wanted, device, allow_host_placed) for lane in lanes]
     wait(futures)
     if queue.stop.is_set():
         # why: the futures hold the failure too; dropped here, and raised as no local of this frame, the refusal's
@@ -467,13 +466,13 @@ def _stream_files(
     return [streamed for future in futures for streamed in future.result()]
 
 
-def _work(queue: _Queue, lane: _Lane, wanted: Taken, device: torch.device) -> list[_Streamed]:
+def _work(queue: _Queue, lane: _Lane, wanted: Taken, device: torch.device, allow_host_placed: bool) -> list[_Streamed]:
     """The files one worker streams through its lane, one at a time, until the queue holds none or the load stops."""
     streamed: list[_Streamed] = []
     # boundary: a failure of any kind stops the queue at once, as a TaskGroup stops its tasks, and propagates unchanged
     try:
         while (item := queue.take()) is not None:
-            result = _stream(item, wanted, lane, device, queue.stop)
+            result = _stream(item, wanted, lane, device, queue.stop, allow_host_placed)
             if result is None:
                 break
             streamed.append(result)
@@ -483,12 +482,12 @@ def _work(queue: _Queue, lane: _Lane, wanted: Taken, device: torch.device) -> li
     return streamed
 
 
-def _stream(
-    item: _OpenFile, wanted: Taken, lane: _Lane, device: torch.device, stop: threading.Event
+def _stream(  # why: open file, placement map, lane, device, stop event, and host placement flag
+    item: _OpenFile, wanted: Taken, lane: _Lane, device: torch.device, stop: threading.Event, allow_host_placed: bool
 ) -> _Streamed | None:
     """The file's `wanted` tensors as raw bytes on `device` once its digest matches its pin; None if the load stops."""
     spans = item.header.tensors
-    targets = _targets(item, wanted, device)
+    targets = _targets(item, wanted, device, allow_host_placed)
     timer = _Timer()
     start = item.header.data_start
     following = 0
@@ -507,12 +506,12 @@ def _stream(
     return _Streamed(tensors=tensors, timer=timer)
 
 
-def _targets(item: _OpenFile, wanted: Taken, device: torch.device) -> list[Tensor | None]:
+def _targets(item: _OpenFile, wanted: Taken, device: torch.device, allow_host_placed: bool) -> list[Tensor | None]:
     """A raw-byte tensor on `device` per taken tensor of the file, None per skipped; a full device refuses the file."""
     spans = item.header.tensors
     # boundary: torch's caching allocator raises OutOfMemoryError on a full device; the file is refused by its name
     try:
-        targets = [target(span, wanted, item.pinned.name, device) for span in spans]
+        targets = [target(s, wanted, item.pinned.name, device, allow_host_placed=allow_host_placed) for s in spans]
     except torch.OutOfMemoryError as error:
         taken = sum(span.end - span.begin for span in spans if span.name in wanted)
         detail = f"{item.pinned.name}'s tensors take {taken} bytes, more than {device} has left"
