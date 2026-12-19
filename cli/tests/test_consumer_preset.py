@@ -194,7 +194,7 @@ def test_placement_arguments_and_fleet_search_enforce_min_ram_gb(tmp_path):
     fleet.search(seed_args, fake_vast, deadline)  # type: ignore[arg-type]  # why: test fake implements Vast.call port
 
     assert len(fake_vast.calls) == 1
-    assert "cpu_ram>=65536" in " ".join(fake_vast.calls[0])
+    assert "cpu_ram>=64" in " ".join(fake_vast.calls[0])
 
 
 @pytest.mark.unit

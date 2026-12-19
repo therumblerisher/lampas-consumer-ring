@@ -157,7 +157,7 @@ PRO_MIX: Final = replace(PRO_W6, name="pro-mix", prefill_positions=_PRO_CHUNK)
 # why: the decode stream's 16-frame window holds the most rounds in flight, so back-to-back rounds fill the slowest hop
 BULK: Final = replace(PRO_W6, name="bulk", round_ms=None, decode_positions=_PRO_CHUNK)
 # why: as Pro's, the stages of Flash's one ring cut; the registry's K for Flash's test rings is its served ring's
-(FLASH_SERVED_STAGES,) = _FLASH.ring_cuts
+FLASH_SERVED_STAGES = min(_FLASH.ring_cuts)
 _FLASH_CHUNK: Final = _recorded(_FLASH.prefill_chunk, "prompt chunk for Flash")  # units: positions, as Pro's
 FLASH_W6: Final = ProbeLoad(
     name="flash-w6",

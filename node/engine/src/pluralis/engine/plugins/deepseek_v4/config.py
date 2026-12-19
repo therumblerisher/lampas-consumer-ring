@@ -301,7 +301,12 @@ def cut_of(layer_count: int, leading: tuple[int, ...]) -> tuple[range, ...]:
 # DSpark's weights and DSpark's first tap layer, 58, ending the stage before it
 RING_CUTS: Final[Mapping[str, Mapping[int, tuple[range, ...]]]] = MappingProxyType(
     {
-        FLASH_0731_ID: MappingProxyType({3: cut_of(FLASH_0731.n_layers, (14, 14))}),
+        FLASH_0731_ID: MappingProxyType(
+            {
+                3: cut_of(FLASH_0731.n_layers, (14, 14)),
+                7: cut_of(FLASH_0731.n_layers, (7, 7, 7, 7, 6, 5)),
+            }
+        ),
         PRO_0813_ID: MappingProxyType({11: cut_of(PRO_0813.n_layers, (5, *(6,) * 9))}),
     }
 )

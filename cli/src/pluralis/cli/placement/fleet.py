@@ -198,7 +198,7 @@ def search(args: argparse.Namespace, vast: Vast, deadline: Deadline, *, location
     geolocations, when each names its country, and anywhere otherwise, read whole (`market.offers`), and the rule
     they are judged by against `deadline` (`offer_terms`)."""
     guarded, rule = offer_terms(args, deadline)
-    ram = f" cpu_ram>={(rule.min_ram_bytes + MIB - 1) // MIB}" if rule.min_ram_bytes > 0 else ""
+    ram = f" cpu_ram>={(rule.min_ram_bytes + 1024 * MIB - 1) // (1024 * MIB)}" if rule.min_ram_bytes > 0 else ""
     query = f"gpu_name in {json.dumps(args.gpu)} num_gpus=1 rentable=true verified=true{ram}"
     options = ("-o", "dph_total", "--limit", str(SEARCH_LIMIT), "--storage", str(rule.min_disk_gb))
     codes = [market.country_of(location) for location in locations]

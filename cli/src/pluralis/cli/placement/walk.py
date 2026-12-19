@@ -1,3 +1,4 @@
+import os
 """The exact choose: the ring of k places with the lowest lap over the measured sites, within the seed's bar and its
 model's first-token budget, as a binary program on HiGHS through `scipy.optimize.milp`, as `placement.alternation`
 solves its rule.
@@ -172,6 +173,8 @@ class _Budget:
     def of(cls, model_id: str | None, places: int) -> "_Budget | None":
         """The budget of a ring of `places` of `model_id`, None for no model, or one the first-token data times on
         another stage count or not at all."""
+        if os.environ.get("LAMPAS_EXPERT_OFFLOAD") == "1":
+            return None
         if model_id is None or first_token.stages(model_id) != places:
             return None
         found, floor = first_token.bounds(model_id), first_token.floor_mbit_s(model_id)
