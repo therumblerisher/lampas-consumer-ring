@@ -1,0 +1,42 @@
+[
+  {
+    "name": "warmup_short",
+    "prompt_tokens": 15,
+    "completion_tokens": 64,
+    "ttft_s": 3.522,
+    "total_s": 16.416,
+    "decode_tps": 4.89,
+    "e2e_tps": 3.9,
+    "preview": "1.  **Analyze the Request**:     *   Topic: Pipeline parallelism.     *   Length: Exactly 2 sentences.     *   Content: Explanation of what it is.  2.  **Define"
+  },
+  {
+    "name": "code_gen",
+    "prompt_tokens": 37,
+    "completion_tokens": 200,
+    "ttft_s": 3.016,
+    "total_s": 45.881,
+    "decode_tps": 4.64,
+    "e2e_tps": 4.36,
+    "preview": "We need to write a clean Python implementation of an O(1) LRU cache using collections.OrderedDict with get, put, and hit-rate tracking. Include type hints.  We'"
+  },
+  {
+    "name": "reasoning",
+    "prompt_tokens": 65,
+    "completion_tokens": 180,
+    "ttft_s": 3.542,
+    "total_s": 43.234,
+    "decode_tps": 4.51,
+    "e2e_tps": 4.16,
+    "preview": "We need answer. Need solve. Need understand problem. \"A 3-node GPU ring has hop latencies of 19ms, 15ms, and 28ms, and stage compute of 30ms each. If speculativ"
+  },
+  {
+    "name": "prefill_1k",
+    "prompt_tokens": 1400,
+    "completion_tokens": 128,
+    "ttft_s": 49.813,
+    "total_s": 82.485,
+    "decode_tps": 3.89,
+    "e2e_tps": 1.55,
+    "preview": "1.  The user provides a long list of identical sections (0-37) describing a distributed inference architecture.  The key components are: pipeline stages, compre"
+  }
+]

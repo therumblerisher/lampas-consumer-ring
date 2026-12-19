@@ -25,6 +25,25 @@ consecutive slice of the model's layers.
 To learn how we designed Lampas, read [our blog post](https://pluralis.ai/blog/decentralized-serving-of-1t-models/).
 To pool your GPUs with other owners for inference, [register here](https://pluralis.ai/pool-inference-compute/).
 
+## Consumer-GPU Offload & 2-Bit MoE Fork
+
+This fork (`feat/consumer-gpu-expert-offload`) extends Pluralis Research's Apache-2.0 Lampas engine to serve frontier
+Mixture-of-Experts models such as DeepSeek V4 Flash (552B) on 12 to 16 GB Blackwell consumer GPUs (RTX 5070 and
+RTX 5070 Ti):
+
+- **Pinned-RAM FP4 expert offloading & VRAM LRU cache (`--expert-offload`, `--expert-cache-gb`):** Stage-wide VRAM LRU
+  cache with double-buffered async PCIe staging, verified bit-exact (`max_abs = 0.0`) on RTX 5070 12 GB and run live
+  over the public internet across 3 consumer GPUs on 3 distinct US ASNs at `$0.92/hr` total (4.5 to 4.9 tok/s decode).
+- **Vast.ai consumer preset (`lampas up ... --consumer`):** Filters Vast.ai offers for RTX 5070 Ti / RTX 5070 hosts
+  with at least 64 GB host RAM (`--min-ram-gb`) and propagates offload settings to stage setup and serving scripts.
+- **2-bit `Q2_S64` `sm_120a` CUDA MoE kernel prototype (`bench_5070_2bit_moe.py`):** Cuts routed-expert VRAM by 47.1%
+  (137.1 GiB to 72.6 GiB) and runs 1.85x to 1.93x faster than Lampas's FP4 kernel on RTX 5070 (0.332 ms/layer cold L2),
+  fitting 100% of DeepSeek V4 Flash in VRAM across 7 to 8x RTX 5070 Ti (16 GB) with zero PCIe offload.
+
+See [CONSUMER_RING_RESULTS.md](CONSUMER_RING_RESULTS.md) for measured silicon and live WAN benchmark tables plus local
+reproduction commands, and [docs/sogni-consumer-moe-rfc.md](docs/sogni-consumer-moe-rfc.md) for the full architecture
+RFC and DePIN fleet lessons.
+
 ## Quick start
 
 To get results like ours, start Claude Code or Codex in a clone of this repository and ask it to run the
