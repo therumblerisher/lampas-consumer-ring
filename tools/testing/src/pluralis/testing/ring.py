@@ -28,6 +28,7 @@ coordinator's endpoint (phase 3's decision 6).
 """
 
 import asyncio
+import os
 import socket
 import uuid
 from collections.abc import Sequence
@@ -52,6 +53,7 @@ from pluralis.engine.coordinator.endpoint import Delivered, Endpoint, Finished, 
 from pluralis.engine.coordinator.records import ROUND_RECORDS_FILE
 from pluralis.engine.coordinator.role import CoordinatorRole
 from pluralis.engine.engine import Ending
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig
 from pluralis.engine.ports import ActivationCoder, ClockPort
 from pluralis.telemetry.sink import EVENTS_FILE, open_sink
 from pluralis.testing.manifests import RingStage, manifest, write_manifest
@@ -352,6 +354,7 @@ def ring_on_tail(  # noqa: PLR0913  # why: the ring, its transport and records, 
     api: bool = False,
     test_ring: bool = True,
     activation_coder: ActivationCoder | None = None,
+    offload: ExpertOffloadConfig | None = None,
 ) -> Ring:
     """The ring whose tail, `ring`'s last stage, runs with the coordinator here on `transport` and `device`, reads its
     checkpoint from `checkpoint_folder`, records under `record_dir / <its node id>`, with frame digests, frame
@@ -359,6 +362,7 @@ def ring_on_tail(  # noqa: PLR0913  # why: the ring, its transport and records, 
     False, its activation codec coding with `activation_coder` where given; the stages before it run in `processes`,
     which the ring stops after its own node."""
     tail_id = ring.stages[-1].node_id
+    resolved_offload = ExpertOffloadConfig.from_env(os.environ) if offload is None else offload
     with ExitStack() as bound:
         sock = _api_socket(bound) if api else None
         root = CompositionRoot(
@@ -375,6 +379,7 @@ def ring_on_tail(  # noqa: PLR0913  # why: the ring, its transport and records, 
             test_ring=test_ring,
             api_socket=sock,
             activation_coder=activation_coder,
+            offload=resolved_offload,
         )
         built = Ring(root.build(), ring, record_dir / tail_id, processes=processes, api_socket=sock)
         bound.pop_all()
@@ -478,7 +483,7 @@ def one_process_three_stage_ring(
     return built
 
 
-def stage_node(
+def stage_node(  # noqa: PLR0913  # why: the stage's manifest, identity, transport, records, and four keyword-only ports
     ring: EpochManifest,
     node_id: str,
     transport: Transport,
@@ -487,10 +492,12 @@ def stage_node(
     device: torch.device = CPU,
     checkpoint_folder: Path | None = None,
     clock: ClockPort | None = None,
+    offload: ExpertOffloadConfig | None = None,
 ) -> Node:
     """The stage `node_id` of `ring` built in this process on `transport`, as its stage process builds it, a test
     ring's, recording under `record_dir`, reading `clock` (the system's by default); stage replay serves it between
     neighbours of its own."""
+    resolved_offload = ExpertOffloadConfig.from_env(os.environ) if offload is None else offload
     root = CompositionRoot(
         ring,
         node_id,
@@ -500,5 +507,6 @@ def stage_node(
         device,
         checkpoint_folder=checkpoint_folder,
         test_ring=True,
+        offload=resolved_offload,
     )
     return root.build()

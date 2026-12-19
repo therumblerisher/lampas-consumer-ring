@@ -33,19 +33,26 @@ from pluralis.engine.plugins.qwen3_5.plugin import Qwen35Plugin
 from pluralis.engine.ports import ModelPlugin
 from pluralis.telemetry.sink import Sink
 
-type PluginOf = Callable[[Path | None, Sink | None], ModelPlugin]
-"""A plugin made for the folder its pinned checkpoints are read from and the sink its loads are reported to."""
+type PluginOf = Callable[[Path | None, Sink | None, ExpertOffloadConfig | None], ModelPlugin]
+"""A plugin made for the folder its pinned checkpoints are read from, the sink its loads are reported to, and optional
+expert-offload settings."""
 
 
-def _deepseek_v4(checkpoint_folder: Path | None, sink: Sink | None) -> ModelPlugin:
-    return DeepSeekV4Plugin(checkpoint_folder, sink=sink)
+def _deepseek_v4(
+    checkpoint_folder: Path | None, sink: Sink | None, offload: ExpertOffloadConfig | None = None
+) -> ModelPlugin:
+    return DeepSeekV4Plugin(checkpoint_folder, sink=sink, offload=offload)
 
 
-def _qwen3_5(checkpoint_folder: Path | None, sink: Sink | None) -> ModelPlugin:
+def _qwen3_5(
+    checkpoint_folder: Path | None, sink: Sink | None, _offload: ExpertOffloadConfig | None = None
+) -> ModelPlugin:
     return Qwen35Plugin(checkpoint_folder, sink=sink)
 
 
-def _mimo_v2(checkpoint_folder: Path | None, sink: Sink | None) -> ModelPlugin:
+def _mimo_v2(
+    checkpoint_folder: Path | None, sink: Sink | None, _offload: ExpertOffloadConfig | None = None
+) -> ModelPlugin:
     return MiMoV2Plugin(checkpoint_folder, sink=sink)
 
 
@@ -147,11 +154,18 @@ def stage_memory(
     return declared(model_id, layers, draft_length, prompt_chunk, offload)
 
 
-def model_plugin(model_id: str, checkpoint_folder: Path | None = None, sink: Sink | None = None) -> ModelPlugin:
-    """The plugin that serves `model_id`, given the folder a pinned checkpoint is read from and the sink its loads are
-    reported to; an id no plugin holds is refused as `unknown_model` before anything is built."""
+def model_plugin(
+    model_id: str,
+    checkpoint_folder: Path | None = None,
+    sink: Sink | None = None,
+    *,
+    offload: ExpertOffloadConfig | None = None,
+) -> ModelPlugin:
+    """The plugin that serves `model_id`, given the folder a pinned checkpoint is read from, the sink its loads are
+    reported to, and optional routed-expert offload settings; an id no plugin holds is refused as `unknown_model`
+    before anything is built."""
     plugin = PLUGINS.get(model_id)
     if plugin is None:
         detail = f"no plugin serves {model_id!r}; the plugins serve {sorted(PLUGINS)}"
         raise PartitionError(PartitionFault.UNKNOWN_MODEL, detail)
-    return plugin(checkpoint_folder, sink)
+    return plugin(checkpoint_folder, sink, offload)

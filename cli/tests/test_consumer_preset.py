@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from pluralis.cli import dispatch, gpu_stage, models, names, plan, ring_args, ring_cut, up, up_inputs
+from pluralis.cli import box_replay, dispatch, gpu_stage, models, names, plan, ring_args, ring_cut, up, up_inputs
 from pluralis.cli.accounts import Setup, VastAccount
 from pluralis.cli.deadline import Deadline
 from pluralis.cli.placement import arguments, fleet
@@ -80,11 +80,12 @@ def test_parse_offer_reads_cpu_ram_in_mib_and_allows_missing_cpu_ram():
     ("cpu_ram", "min_ram_bytes", "expected"),
     [
         pytest.param(None, 0, None, id="missing-cpu-ram-allowed-when-floor-zero"),
-        pytest.param(None, 64_000_000_000, OfferRefusal.HOST_MEMORY, id="missing-cpu-ram-refused-when-floor-set"),
-        pytest.param(32768, 64_000_000_000, OfferRefusal.HOST_MEMORY, id="32-gib-refused-under-64-gb-floor"),
-        pytest.param(49152, 64_000_000_000, OfferRefusal.HOST_MEMORY, id="48-gib-refused-under-64-gb-floor"),
-        pytest.param(62000, 64_000_000_000, None, id="62000-mib-ddr5-64gb-host-accepted"),
-        pytest.param(65536, 64_000_000_000, None, id="65536-mib-host-accepted"),
+        pytest.param(None, 64 * 2**30, OfferRefusal.HOST_MEMORY, id="missing-cpu-ram-refused-when-floor-set"),
+        pytest.param(32768, 64 * 2**30, OfferRefusal.HOST_MEMORY, id="32-gib-refused-under-64-gib-floor"),
+        pytest.param(49152, 64 * 2**30, OfferRefusal.HOST_MEMORY, id="48-gib-refused-under-64-gib-floor"),
+        pytest.param(62000, 64 * 2**30, OfferRefusal.HOST_MEMORY, id="62000-mib-under-64-gib-tail-floor"),
+        pytest.param(65536, 64 * 2**30, None, id="65536-mib-64-gib-host-accepted"),
+        pytest.param(131072, 64 * 2**30, None, id="128-gib-host-accepted"),
     ],
 )
 def test_host_ram_refusal_filtering(cpu_ram, min_ram_bytes, expected):
@@ -98,10 +99,10 @@ def test_host_ram_refusal_filtering(cpu_ram, min_ram_bytes, expected):
 @pytest.mark.unit
 @pytest.mark.assertion("CONSUMER-1")
 def test_choose_skips_32gb_offer_and_selects_64gb_consumer_offer():
-    """choose() rejects a cheaper 32 GB host under HOST_MEMORY and selects a 64 GB host."""
+    """choose() rejects a cheaper 32 GB host under HOST_MEMORY and selects a 64 GiB host."""
     cheap_32gb = make_offer(id=1, dph_total=0.10, cpu_ram=32768)
-    valid_64gb = make_offer(id=2, dph_total=0.18, cpu_ram=62000)
-    rule = replace(BASE_RULE, min_ram_bytes=64_000_000_000)
+    valid_64gb = make_offer(id=2, dph_total=0.18, cpu_ram=65536)
+    rule = replace(BASE_RULE, min_ram_bytes=64 * 2**30)
 
     picked = choose([cheap_32gb, valid_64gb], rule)
 
@@ -179,7 +180,7 @@ def test_placement_arguments_and_fleet_search_enforce_min_ram_gb(tmp_path):
 
     deadline = Deadline.after(2.0)
     _, rule = fleet.offer_terms(seed_args, deadline)
-    assert rule.min_ram_bytes == 64_000_000_000
+    assert rule.min_ram_bytes == 64 * 2**30
 
     class FakeVast:
         def __init__(self) -> None:
@@ -193,8 +194,7 @@ def test_placement_arguments_and_fleet_search_enforce_min_ram_gb(tmp_path):
     fleet.search(seed_args, fake_vast, deadline)  # type: ignore[arg-type]  # why: test fake implements Vast.call port
 
     assert len(fake_vast.calls) == 1
-    expected_mib = 64_000_000_000 // MIB
-    assert f"cpu_ram>={expected_mib}" in " ".join(fake_vast.calls[0])
+    assert "cpu_ram>=65536" in " ".join(fake_vast.calls[0])
 
 
 @pytest.mark.unit
@@ -314,3 +314,49 @@ def test_gpu_stage_and_live_serving_propagate_expert_offload_env(tmp_path):
         ]
     )
     assert (setup_args.expert_offload, setup_args.expert_cache_gb) == (True, 3.5)
+
+    # why: box_replay forwards offload env vars for remote stage replays
+    replay_cmd = box_replay.remote_command(stage0, "head", "/root/ring/out/head/run-1")
+    assert "PLURALIS_EXPERT_OFFLOAD=1" in replay_cmd
+    assert "PLURALIS_EXPERT_CACHE_GB=3.5" in replay_cmd
+
+    # why: --expert-cache-gb 0 (stream-only) is accepted on up and ring-run, and refused without --expert-offload
+    stream_only = dispatch.command_line().parse_args(["up", FLASH_NAME, "--consumer", "--expert-cache-gb", "0"])
+    assert stream_only.expert_cache_gb == 0.0
+    stream_setup = ring_args.parse_session_arguments(
+        [
+            "setup",
+            "--place-dir",
+            str(tmp_path / "place"),
+            "--run-dir",
+            str(tmp_path / "ring"),
+            "--expert-offload",
+            "--expert-cache-gb",
+            "0",
+        ]
+    )
+    assert stream_setup.expert_cache_gb == 0.0
+    with pytest.raises(SystemExit, match="2"):
+        ring_args.parse_session_arguments(
+            [
+                "setup",
+                "--place-dir",
+                str(tmp_path / "place"),
+                "--run-dir",
+                str(tmp_path / "ring"),
+                "--expert-cache-gb",
+                "3.5",
+            ]
+        )
+    with pytest.raises(ValueError, match="expert_cache_gb requires expert_offload"):
+        plan.RingPlan(
+            model_id=FLASH_0731_ID,
+            layers=ring.layers,
+            partition=ring.partition,
+            prefill_chunk_positions=32,
+            mailbox="/root/ring/mailbox",
+            stages=base_plan.stages,
+            tail=base_plan.tail,
+            expert_offload=False,
+            expert_cache_gb=3.5,
+        )

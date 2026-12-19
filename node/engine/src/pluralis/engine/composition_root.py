@@ -79,6 +79,7 @@ from pluralis.engine.frames.links import expect_predecessor
 from pluralis.engine.frames.payloads import PAYLOADS_DIR, FramePayloads
 from pluralis.engine.frames.timings import FrameTimings
 from pluralis.engine.kernels.binding import KernelMismatchError
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig
 from pluralis.engine.plugins.registry import model_plugin
 from pluralis.engine.ports import ActivationCoder, ClockPort, ExecutionBackendPort, ExecutionReport, ModelPlugin
 from pluralis.engine.stage.stage import Stage
@@ -245,6 +246,7 @@ class CompositionRoot:
         api_socket: socket.socket | None = None,
         hold_for_go_s: float | None = None,
         activation_coder: ActivationCoder | None = None,
+        offload: ExpertOffloadConfig | None = None,
     ) -> None:
         self._manifest = manifest
         self._node_id = node_id
@@ -260,6 +262,7 @@ class CompositionRoot:
         self._api_socket = api_socket
         self._hold_for_go_s = hold_for_go_s
         self._activation_coder = activation_coder
+        self._offload = offload
 
     def build(self) -> Node:
         """The node, after refusing a manifest that does not name it, names another engine build or is a greedy test
@@ -292,7 +295,7 @@ class CompositionRoot:
         # dials while this stage still loads must find it accepting within its handshake's deadline
         expect_predecessor(self._transport, manifest, index)
         sink = open_sink(self._record_dir / EVENTS_FILE)
-        plugin = model_plugin(manifest.model_id, self._checkpoint_folder, sink)
+        plugin = model_plugin(manifest.model_id, self._checkpoint_folder, sink, offload=self._offload)
         spec = plugin.spec(manifest.model_id)
         chat = None if self._api_socket is None else plugin.chat_text(manifest.model_id)
         # why: before the weights load, so a ring that codes its frames with no fitted state reads no checkpoint file

@@ -29,6 +29,7 @@ from pluralis.engine.plugins.deepseek_v4.config import (
 )
 from pluralis.engine.plugins.deepseek_v4.expert_offload import (
     ExpertOffloadConfig,
+    OffloadStageRuntime,
     OffloadStats,
     VramExpertCache,
     expert_bytes_for,
@@ -40,7 +41,7 @@ from pluralis.engine.plugins.deepseek_v4.moe import (
     MoeLevers,
     fastest_levers,
 )
-from pluralis.engine.plugins.deepseek_v4.weights import SeededWeights, weight_specs
+from pluralis.engine.plugins.deepseek_v4.weights import SeededWeights, host_fused_bank, weight_specs
 from pluralis.engine.plugins.safetensors import FormatError, StoredDtype, TensorSpan
 from pluralis.testing.stage_memory import FLASH_0731_CUT
 
@@ -279,7 +280,7 @@ def test_placement_and_checkpoint_offload_routed_experts_to_host_memory(tmp_path
     )
     assert loaded.tensor("embed.weight").device == target_device
     assert loaded.tensor("layers.0.ffn.gate.weight").device == target_device
-    host_bank = loaded.host_fused_bank("layers.0.ffn.", pin_memory=True)
+    host_bank = host_fused_bank(loaded, "layers.0.ffn.", tiny.n_routed_experts, pin_memory=True)
     assert host_bank.w13.device.type == "cpu"
     assert host_bank.w2.device.type == "cpu"
     assert host_bank.experts == 4
@@ -413,3 +414,37 @@ def test_fastest_levers_and_offload_moe_guards() -> None:
             deep_gemm=False,
             workspace=ws,
         )
+
+
+def test_offload_runtime_flush_and_reset_stats_clears_round_and_cumulative_totals() -> None:
+    """`flush_and_reset_stats` clears both per-round and cumulative counters without emitting a log line, and
+    `extra_reserve_bytes` reduces auto-sized cache capacity on CUDA without underflowing below 0."""
+    runtime = OffloadStageRuntime(
+        ExpertOffloadConfig(enabled=True, cache_slots=4, staging_slots=4),
+        torch.device("cpu"),
+        hidden=128,
+        inter=128,
+        n_routed_experts=8,
+        picks=2,
+    )
+    runtime.stats.record_call()
+    runtime.stats.record_cache(hits=2, misses=1, evictions=1, cache_used=3)
+    runtime.stats.record_timing(dma_ms=1.5, compute_ms=0.5)
+    runtime.finish_round()
+    runtime.stats.record_call()
+    runtime.stats.record_cache(hits=1, misses=2, evictions=0, cache_used=4)
+    runtime.flush_and_reset_stats()
+    assert (runtime.stats.calls, runtime.stats.hits, runtime.stats.misses, runtime.stats.evictions) == (0, 0, 0, 0)
+    assert (runtime.stats.total_calls, runtime.stats.total_hits, runtime.stats.total_misses) == (0, 0, 0)
+    assert (runtime.stats.total_dma_ms, runtime.stats.total_compute_ms) == (0.0, 0.0)
+    if torch.cuda.is_available():
+        huge = OffloadStageRuntime(
+            ExpertOffloadConfig(enabled=True, staging_slots=4),
+            torch.device("cuda", 0),
+            hidden=128,
+            inter=128,
+            n_routed_experts=8,
+            picks=2,
+            extra_reserve_bytes=1024 * GIB,
+        )
+        assert huge.cache.capacity == 0

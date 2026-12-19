@@ -306,7 +306,7 @@ class MoE:
     activation scales that aren't powers of two; and `in_graph` or `megamoe` on a dispatch other than the grouped
     one."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913  # why: config, weights, prefix, layer, levers, and keyword-only backend ports
         self,
         config: V4Config,
         weights: WeightSource,
@@ -316,11 +316,13 @@ class MoE:
         *,
         deep_gemm: bool,
         workspace: ExpertWorkspaces,
+        quantise: Callable[..., tuple[Tensor, Tensor]] = quantise_activations,
     ) -> None:
         self._layer = layer
         self._dim = config.dim
         self._topk = config.n_activated_experts
         self._route_scale = config.route_scale
+        self._quantise = quantise
         if levers.in_graph and levers.dispatch is not MoeDispatch.GROUPED:
             detail = f"layer {layer}'s {levers.dispatch.value} dispatch reads the host, so no graph can hold it"
             raise KernelMismatchError(detail)
@@ -514,7 +516,7 @@ class MoE:
         shape = x.size()
         x = x.view(-1, self._dim)
         weights, indices = route(x, token_ids.flatten())
-        values, scales = quantise_activations(x, round_scale=self._round_scale, scale_dtype=self._scale_dtype)
+        values, scales = self._quantise(x, round_scale=self._round_scale, scale_dtype=self._scale_dtype)
         y = runtime.routed_sum(self._layer, values, scales, indices, weights, host_bank, space)
         y += shared(self._shared, x, None)
         return y.type_as(x).view(shape)
@@ -531,7 +533,7 @@ class MoE:
                 detail = f"a frame of {rows} rows reached a mixture of experts whose stage bound no MegaMoE workspace"
                 raise KernelMismatchError(detail)
             return megamoe.routed_sum(x, weights, indices, *self._wide)
-        values, scales = quantise_activations(x, round_scale=self._round_scale, scale_dtype=self._scale_dtype)
+        values, scales = self._quantise(x, round_scale=self._round_scale, scale_dtype=self._scale_dtype)
         return fused_experts.routed_sum(values, scales, indices, weights, *fused)
 
 

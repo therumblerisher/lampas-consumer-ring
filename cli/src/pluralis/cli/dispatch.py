@@ -52,7 +52,7 @@ from pluralis.cli import stops
 from pluralis.cli.console import flushed_or_dropped, screen, spinning, step_line, stop_line
 from pluralis.cli.names import BOX, PLACE, command, owner_variable, settings_file, shown, version
 from pluralis.cli.pins import PUBLISHED
-from pluralis.cli.quantities import at_least, positive_finite
+from pluralis.cli.quantities import at_least, finite_at_least_zero, positive_finite
 
 # why: the help's options, `reproduce`'s, two to a row, each as typed and what it does
 OPTIONS: Final = (
@@ -264,9 +264,9 @@ def command_line() -> argparse.ArgumentParser:
             )
             sub.add_argument(
                 "--expert-cache-gb",
-                type=positive_finite,
+                type=finite_at_least_zero,
                 metavar="GB",
-                help="GPU expert LRU cache budget in GB when --consumer is set",
+                help="GPU expert LRU cache budget in GiB when --consumer is set (0 for stream-only)",
             )
     return parser
 

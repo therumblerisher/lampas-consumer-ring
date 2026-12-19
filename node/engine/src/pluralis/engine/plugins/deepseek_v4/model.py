@@ -38,6 +38,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from pluralis.engine.config import MAX_SESSIONS
 from pluralis.engine.kernels import megamoe
 from pluralis.engine.kernels.fused_experts import SharedWorkspace
 from pluralis.engine.plugins.deepseek_v4.attention import Attention, insert_table, rope_table
@@ -45,6 +46,7 @@ from pluralis.engine.plugins.deepseek_v4.block import Block
 from pluralis.engine.plugins.deepseek_v4.config import V4Config
 from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig, OffloadStageRuntime
 from pluralis.engine.plugins.deepseek_v4.hyper import StreamMix, hc_head
+from pluralis.engine.plugins.deepseek_v4.memory import stage_memory as declared_stage_memory
 from pluralis.engine.plugins.deepseek_v4.moe import REFERENCE_LEVERS, ExpertWorkspaces, MoeDispatch, MoeLevers
 from pluralis.engine.plugins.deepseek_v4.norm import rms_norm
 from pluralis.engine.plugins.deepseek_v4.slots import (
@@ -244,14 +246,39 @@ class StageModel:
         self._layer_start = layer_start
         self._device = backend.device_group()[0]
         layers = range(layer_start, layer_end)
+        is_tail = layer_end == config.n_layers
+        offload_cfg = ExpertOffloadConfig(enabled=True) if offload is None else offload
+        extra_reserve = 0
+        if levers.dispatch is MoeDispatch.OFFLOAD and self._device.type == "cuda":
+            # why: reserve GPU memory for sessions, rotary tables, workspaces, and tail drafter allocated after runtime
+            # init so auto-sized LRU cache allocation never crowds out warm-up or MAX_SESSIONS slots
+            declared = declared_stage_memory(
+                config,
+                layers,
+                config.dspark_block_size,
+                prompt_chunk=prompt_chunk,
+                fp8_wo_a=False,
+                deep_gemm=deep_gemm,
+                fp8_attention=fp8_attention,
+                offload=offload_cfg,
+            )
+            rope_tables = (3 if is_tail else 2) * config.max_positions * (config.rope_head_dim // 2) * 8
+            insert_tables = (
+                len({bool(config.compress_ratios[layer]) for layer in layers})
+                * config.max_positions
+                * config.rope_head_dim
+                * 4
+            )
+            extra_reserve = MAX_SESSIONS.value * declared.session_bytes + rope_tables + insert_tables
         self._offload_runtime = (
             OffloadStageRuntime(
-                ExpertOffloadConfig(enabled=True) if offload is None else offload,
+                offload_cfg,
                 self._device,
                 hidden=config.dim,
                 inter=config.moe_inter_dim,
                 n_routed_experts=config.n_routed_experts,
                 picks=config.n_activated_experts,
+                extra_reserve_bytes=extra_reserve,
             )
             if levers.dispatch is MoeDispatch.OFFLOAD
             else None
@@ -282,7 +309,6 @@ class StageModel:
         )
         self._plans = stage_plans([layer.plan for layer in self._layers])
         self._embed = weights.tensor("embed.weight") if layer_start == 0 else None
-        is_tail = layer_end == config.n_layers
         if is_tail and head is None:
             head = output_head(config, weights, "", "head.weight")
         self._head = head if is_tail else None
@@ -323,6 +349,9 @@ class StageModel:
             chunks = [chunk for chunk in found if chunk.family != DECODE]
             warm_chunks(slot, self._layers, self._plans, chunks, self._backend)
         self.release_state(slot)
+        if self._offload_runtime is not None:
+            # why: warm-up runs every graph key once; drop its queued events and counts before real serving rounds
+            self._offload_runtime.flush_and_reset_stats()
 
     def run(
         self,
@@ -455,8 +484,6 @@ class StageModel:
         projection a single position takes, or all of them by one projection."""
         count = len(token_ids)
         out = self._chunk_pass(slot, start_position, token_ids, hidden)
-        if self._offload_runtime is not None:
-            self._offload_runtime.finish_round()
         head = self._head
         if head is None:
             _filled(rows.hidden).narrow(0, at, count).copy_(out[0])

@@ -125,7 +125,7 @@ def engine() -> Engine:
 
 
 def offload_environment(*, expert_offload: bool = False, expert_cache_gb: float | None = None) -> dict[str, str]:
-    """The expert-offload environment variables when `expert_offload` is on, with the GPU LRU cache budget in GB when
+    """The expert-offload environment variables when `expert_offload` is on, with the GPU LRU cache budget in GiB when
     `expert_cache_gb` names one; empty otherwise."""
     if not expert_offload:
         return {}
@@ -145,6 +145,13 @@ def gpu_environment(
     return dict(table().gpu_environment) | offload_environment(
         expert_offload=expert_offload, expert_cache_gb=expert_cache_gb
     )
+
+
+def offload_flags(*, expert_offload: bool = False, expert_cache_gb: float | None = None) -> list[str]:
+    """CLI flags for `python -m pluralis.engine` when routed-expert offloading is enabled."""
+    if not expert_offload:
+        return []
+    return ["--expert-offload", *([] if expert_cache_gb is None else ["--expert-cache-gb", f"{expert_cache_gb:g}"])]
 
 
 def model(model_id: str) -> Model:

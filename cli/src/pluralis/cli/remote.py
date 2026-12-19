@@ -337,6 +337,7 @@ class RemoteStageProcess:
             *keep_warm_flag(flags.decode_keep_warm),
             *([] if flags.hold_for_go_s is None else ["--hold-for-go", f"{flags.hold_for_go_s:g}"]),
             *([] if flags.activation_coder is None else ["--activation-coder", flags.activation_coder]),
+            *models.offload_flags(expert_offload=stage.expert_offload, expert_cache_gb=stage.expert_cache_gb),
         ]
         process = cls(box, stage, local_dir, stop_s=stop_s)
         process._claim()

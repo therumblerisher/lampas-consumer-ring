@@ -34,8 +34,6 @@ on the process's `PATH`; torch loads it from a build folder no other local user 
 
 import functools
 import importlib.util
-import os
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -74,13 +72,6 @@ INTERLEAVE: Final = 8
 # its last code
 WORD_PAD: Final = 3
 CUDA_FLAGS: Final = ("-O3", f"-gencode=arch=compute_{ARCH[0]}{ARCH[1]}a,code=sm_{ARCH[0]}{ARCH[1]}a")
-DECLARATION: Final = (
-    "void run(torch::Tensor act, torch::Tensor act_scale, torch::Tensor ids, torch::Tensor weights, torch::Tensor w13,"
-    " torch::Tensor w13_scale, torch::Tensor w2, torch::Tensor w2_scale, torch::Tensor products,"
-    " torch::Tensor down_act, torch::Tensor down_scale, torch::Tensor slot_out, torch::Tensor out,"
-    " torch::Tensor block_counters, torch::Tensor tile_counters, double swiglu_limit, bool weight_in_fc1,"
-    " bool bf16_chain, double amax_floor, int64_t grid, bool pdl);"
-)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -518,23 +509,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 
 def _ensure_nvcc() -> None:
-    """Expose a wheel-bundled `nvidia.cu13` (or `nvidia.cuda_nvcc`) toolkit on `PATH` and `CUDA_HOME` when `nvcc` is
-    missing from the environment, so torch's extension builder finds it."""
-    if shutil.which("nvcc") is not None and cpp_extension.CUDA_HOME is not None:
+    """Point torch's extension builder at a wheel-bundled `nvidia.cu13` (or `nvidia.cuda_nvcc`) toolkit when
+    `cpp_extension.CUDA_HOME` is unset, without reading or mutating `os.environ`."""
+    if cpp_extension.CUDA_HOME is not None:
         return
     for package in _CUDA_PACKAGES:
         spec = importlib.util.find_spec(package)
         locations = () if spec is None or spec.submodule_search_locations is None else spec.submodule_search_locations
         for location in locations:
             cuda_root = Path(location)
-            bin_dir = cuda_root / "bin"
-            if (bin_dir / "nvcc").is_file():
-                os.environ.setdefault("CUDA_HOME", str(cuda_root))
-                path = os.environ.get("PATH", "")
-                if str(bin_dir) not in path.split(os.pathsep):
-                    os.environ["PATH"] = f"{bin_dir}{os.pathsep}{path}" if path else str(bin_dir)
-                if cpp_extension.CUDA_HOME is None:
-                    cpp_extension.CUDA_HOME = str(cuda_root)
+            if (cuda_root / "bin" / "nvcc").is_file():
+                cpp_extension.CUDA_HOME = str(cuda_root)
                 return
 
 

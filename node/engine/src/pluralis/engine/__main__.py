@@ -53,6 +53,7 @@ other than the operating system's defaults, and a restart policy, which belongs 
 import argparse
 import asyncio
 import ipaddress
+import math
 import re
 import sys
 import uuid
@@ -79,6 +80,7 @@ from pluralis.engine.frames.activation import CodecRefusedError
 from pluralis.engine.frames.links import LostLink, RefusalReport, record_check
 from pluralis.engine.kernels.binding import KernelMismatchError
 from pluralis.engine.plugins.checkpoint import CheckpointError
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig
 from pluralis.engine.plugins.partition import PartitionError
 from pluralis.engine.plugins.safetensors import FormatError
 from pluralis.engine.ports import ActivationCoder
@@ -328,11 +330,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="the entropy coder of the activation codec's symbols in place of the model's own; every stage of a ring "
         "takes the same",
     )
+    parser.add_argument(
+        "--expert-offload",
+        action="store_true",
+        help="offload FP4 routed experts to pinned host RAM with a stage-wide VRAM LRU cache",
+    )
+    parser.add_argument(
+        "--expert-cache-gb",
+        type=_nonneg_float,
+        metavar="GB",
+        help="GPU expert LRU cache budget in GiB (requires --expert-offload; 0 for stream-only)",
+    )
     arguments = parser.parse_args(argv)
+    if arguments.expert_cache_gb is not None and not arguments.expert_offload:
+        parser.error("--expert-cache-gb requires --expert-offload")
     if arguments.decode_keep_warm and not TRANSPORTS[arguments.adapter].keeps_warm:
         parser.error(f"--decode-keep-warm pads TLS links alone; --adapter {arguments.adapter} never pads")
     sink = open_sink(arguments.record_dir / EVENTS_FILE)
     return asyncio.run(_supervise(arguments, sink))
+
+
+def _nonneg_float(text: str) -> float:
+    """A finite non-negative float for `--expert-cache-gb`."""
+    value = float(text)
+    if not math.isfinite(value) or value < 0.0:
+        detail = f"{text} is not a finite non-negative number"
+        raise argparse.ArgumentTypeError(detail)
+    return value
 
 
 class SecondsError(argparse.ArgumentTypeError):
@@ -406,6 +430,7 @@ async def _serve(arguments: argparse.Namespace, sink: Sink) -> int:
             profile=arguments.profile,
             hold_for_go_s=arguments.hold_for_go,
             activation_coder=arguments.activation_coder,
+            offload=ExpertOffloadConfig(enabled=arguments.expert_offload, cache_gb=arguments.expert_cache_gb),
         ).build()
         failing.pop_all()
     stage = manifest.stages[node.stage_index]

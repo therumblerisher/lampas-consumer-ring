@@ -15,7 +15,7 @@ from pluralis.cli.lines import PLACE_COMMAND
 from pluralis.cli.link_measure import CONNECTS
 from pluralis.cli.link_shape import MOST_DELAY_MS, MOST_MBIT_S
 from pluralis.cli.placement.arguments import IPERF_S, OMIT_S
-from pluralis.cli.quantities import at_least, positive_finite
+from pluralis.cli.quantities import at_least, finite_at_least_zero
 from pluralis.cli.ring_probe import LOADS, LONGEST_S, PREFLIGHT_S, ProbeLoad
 from pluralis.contracts.profile import TemperatureMilli, TopPMilli
 
@@ -159,7 +159,10 @@ def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
     ending.add_argument("--place-dir", type=Path, required=True, help=f"the placement run's folder ({PLACE_COMMAND})")
     ending.add_argument("--run-dir", type=Path, required=True, help="the folder of the run whose boxes these are")
     ending.add_argument("--vastai", help="the vast CLI; the one the placement's seed recorded by default")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.command == "run" and args.expert_cache_gb is not None and not args.expert_offload:
+        serving.error("--expert-cache-gb requires --expert-offload")
+    return args
 
 
 def parse_session_arguments(argv: Sequence[str]) -> argparse.Namespace:
@@ -251,6 +254,8 @@ def parse_session_arguments(argv: Sequence[str]) -> argparse.Namespace:
         help="an earlier part's folder, RUN/parts/NAME: serve only the requests it holds no record of",
     )
     args = parser.parse_args(argv)
+    if args.command == "setup" and args.expert_cache_gb is not None and not args.expert_offload:
+        setting.error("--expert-cache-gb requires --expert-offload")
     if args.command == "part" and args.reverse and args.probe is None:
         parting.error("--reverse reverses a probe ring; give --probe, or leave --reverse out")
     if args.command == "part" and (refused := paired_refusal(args)) is not None:
@@ -293,7 +298,9 @@ def _offload_options(sub: argparse.ArgumentParser) -> None:
     """Expert-offload flags shared by `tools/ring-run run` and `setup`."""
     sub.add_argument("--expert-offload", action="store_true", help="enable CPU-to-GPU expert offloading")
     sub.add_argument(
-        "--expert-cache-gb", type=positive_finite, help="GPU expert LRU cache budget in GB when offloading"
+        "--expert-cache-gb",
+        type=finite_at_least_zero,
+        help="GPU expert LRU cache budget in GiB when offloading (0 for stream-only)",
     )
 
 

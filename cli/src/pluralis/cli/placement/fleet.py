@@ -174,7 +174,7 @@ def offer_terms(args: argparse.Namespace, deadline: Deadline) -> tuple[Deadline,
     # hours it adds (`extend._estimate`); 3.6e-6 is 3,600 s an hour over 1e9 bytes a GB
     frames_gb_an_hour = frame_sizes(args.model, args.drafts, args.stages).verify_bytes * args.rounds_per_s * 3.6e-6
     skips = history.skips(history.read(state_dir()), datetime.now(UTC))
-    # units: decimal GB (10**9 bytes), accepting real 64 GB DDR5 hosts reporting 62,000-65,536 MiB
+    # units: binary GiB (2**30 bytes = 1,024 MiB), matching the engine's 64 GiB offload host-RAM admission floor
     min_ram_gb = getattr(args, "min_ram_gb", 0.0) or 0.0
     rule = offer_rule(
         args.gpu,
@@ -184,7 +184,7 @@ def offer_terms(args: argparse.Namespace, deadline: Deadline) -> tuple[Deadline,
         disk_gb=DEFAULT_DISK_GB + args.stage_gb,
         download_gb=DOWNLOAD_GB + args.stage_gb + frames_gb_an_hour * guarded.hours,
         min_gpu_bytes={},
-        min_ram_bytes=int(min_ram_gb * 10**9),
+        min_ram_bytes=round(min_ram_gb * 2**30),
         max_usd_per_download_gb=args.max_download_usd_per_gb,
         upload_gb=frames_gb_an_hour * guarded.hours,
     )
@@ -198,7 +198,7 @@ def search(args: argparse.Namespace, vast: Vast, deadline: Deadline, *, location
     geolocations, when each names its country, and anywhere otherwise, read whole (`market.offers`), and the rule
     they are judged by against `deadline` (`offer_terms`)."""
     guarded, rule = offer_terms(args, deadline)
-    ram = f" cpu_ram>={max(1, rule.min_ram_bytes // MIB)}" if rule.min_ram_bytes > 0 else ""
+    ram = f" cpu_ram>={(rule.min_ram_bytes + MIB - 1) // MIB}" if rule.min_ram_bytes > 0 else ""
     query = f"gpu_name in {json.dumps(args.gpu)} num_gpus=1 rentable=true verified=true{ram}"
     options = ("-o", "dph_total", "--limit", str(SEARCH_LIMIT), "--storage", str(rule.min_disk_gb))
     codes = [market.country_of(location) for location in locations]

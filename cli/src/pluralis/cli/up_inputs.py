@@ -49,10 +49,10 @@ SET_BY_REPRODUCE: Final = SET_BY_UP | {"--transport", "--prereg"}
 # stage the same
 CARD: Final = "RTX PRO 6000"
 GPU_NAMES: Final = ("RTX PRO 6000 S", "RTX PRO 6000 WS")
-# why: consumer-GPU preset (`up --consumer`), 12-16 GB Blackwell cards backed by >=64 GB host RAM for expert offload
+# why: consumer-GPU preset (`up --consumer`), 12-16 GB Blackwell cards backed by >=64 GiB host RAM for expert offload
 CONSUMER_CARD: Final = "RTX 5070 / 5070 Ti"
 CONSUMER_GPU_NAMES: Final = ("RTX 5070 Ti", "RTX 5070")
-# units: decimal GB, accepting real 64 GB DDR5 hosts reporting 62,000-65,536 MiB while rejecting 32/48 GB hosts
+# units: GiB (2**30 bytes = 1,024 MiB), aligned with the engine's 64 GiB offload host-RAM admission floor
 CONSUMER_MIN_RAM_GB: Final = 64.0
 
 

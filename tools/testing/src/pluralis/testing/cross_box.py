@@ -34,6 +34,7 @@ from pluralis.cli.remote import RemoteStage, RemoteStageProcess, StartFlags, Tai
 from pluralis.cli.ring_cut import DEEPSEEK_V4_TINY, MANIFEST_FILE, RingModel
 from pluralis.contracts.profile import ExecutionProfile
 from pluralis.contracts.transports import manifest_address
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig
 from pluralis.engine.ports import ActivationCoder
 from pluralis.testing.manifests import RingStage, manifest, write_manifest
 from pluralis.testing.ring import Ring, StageHandle, ring_on_tail
@@ -188,7 +189,9 @@ def cross_box_ring(  # noqa: PLR0913  # why: the ring's launch, its tail and the
         activation_coder=activation_coder,
     )
     # why: the tail computes in this process, whose first cuBLAS call comes later, in `ring_on_tail`
-    os.environ.update(gpu_environment(tail.device))
+    os.environ.update(
+        gpu_environment(tail.device, expert_offload=tail.expert_offload, expert_cache_gb=tail.expert_cache_gb)
+    )
     transport = Transport(tail.adapter, tail.bind, decode_keep_warm=decode_keep_warm)
     # why: the ring's manifest is written here before any stage's record comes back, whichever launch starts them
     record_dir.mkdir(parents=True, exist_ok=True)
@@ -218,6 +221,7 @@ def cross_box_ring(  # noqa: PLR0913  # why: the ring's launch, its tail and the
             api=api,
             test_ring=test_ring,
             activation_coder=None if activation_coder is None else ActivationCoder(activation_coder),
+            offload=ExpertOffloadConfig(enabled=tail.expert_offload, cache_gb=tail.expert_cache_gb),
         )
         stages.release(ring.ring_epoch, time.monotonic() - building)
         # why: the ring stops the stages from here on, after its own node has closed its links

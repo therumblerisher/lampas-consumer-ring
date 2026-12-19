@@ -26,6 +26,7 @@ from typing import IO, Final, Literal, Self, cast
 import torch
 
 from pluralis.cli.stage_records import STDERR_FILE, STOP_TIMEOUT_S, StageStartError
+from pluralis.engine.plugins.deepseek_v4.expert_offload import ExpertOffloadConfig
 from pluralis.telemetry.sink import EVENTS_FILE
 
 # why: a stage process imports torch and binds before its ready line; a loaded CI runner takes several seconds
@@ -86,6 +87,12 @@ class StageProcess:
             torch.cuda.empty_cache()
         record_dir.mkdir(parents=True, exist_ok=True)
         env = stage_process_environment(environment, import_path)
+        offload = ExpertOffloadConfig.from_env(env)
+        offload_flags = (
+            ["--expert-offload", *([] if offload.cache_gb is None else ["--expert-cache-gb", f"{offload.cache_gb:g}"])]
+            if offload.enabled
+            else []
+        )
         folder = [] if checkpoint_folder is None else ["--checkpoint-folder", str(checkpoint_folder)]
         command = [
             sys.executable,
@@ -107,6 +114,7 @@ class StageProcess:
             *(["--frame-payloads"] if frame_payloads else []),
             *(["--profile"] if profile else []),
             *([] if hold_for_go_s is None else ["--hold-for-go", str(hold_for_go_s)]),
+            *offload_flags,
         ]
         with (record_dir / STDERR_FILE).open("w", encoding="utf-8") as stderr:
             process = subprocess.Popen(  # noqa: S603  # why: the arguments are this launcher's own, no peer's input

@@ -48,7 +48,6 @@ from pluralis.engine.plugins.checkpoint import (
     read_weight_map,
 )
 from pluralis.engine.plugins.deepseek_v4.config import FP4, FP4_BLOCK, FP8_BLOCK, V4Config
-from pluralis.engine.plugins.deepseek_v4.expert_offload import HostFusedBank
 from pluralis.engine.plugins.deepseek_v4.weights import (
     DOWN,
     E2M1_X2,
@@ -181,24 +180,6 @@ class CheckpointWeights:
                 raise NotLoadedError(f"{prefix}experts")
             self._repacked[prefix] = fused_experts.megamoe_layout(bank.w13, bank.w13_scale, bank.w2, bank.w2_scale)
         return self._repacked[prefix]
-
-    def host_fused_bank(self, prefix: str, *, pin_memory: bool = True) -> HostFusedBank:
-        """The bank at `prefix` in MegaMoE layout in host RAM (pinned when requested and CUDA is available), preserving
-        in-place pinned storage when loaded with `offload_experts=True`."""
-        bank = self.fused_bank(prefix)
-        pin = pin_memory and torch.cuda.is_available()
-
-        def host_tensor(tensor: Tensor) -> Tensor:
-            cpu = tensor if tensor.device.type == "cpu" else tensor.detach().cpu()
-            cpu = cpu.contiguous()
-            return cpu.pin_memory() if pin and not cpu.is_pinned() else cpu
-
-        return HostFusedBank(
-            w13=host_tensor(bank.w13),
-            w13_scale=host_tensor(bank.w13_scale),
-            w2=host_tensor(bank.w2),
-            w2_scale=host_tensor(bank.w2_scale),
-        )
 
 
 def stage_tensors(config: V4Config, layers: range, *, drafter: bool, fp8_wo_a: bool = False) -> frozenset[str]:

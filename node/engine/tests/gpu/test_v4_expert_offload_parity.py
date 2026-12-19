@@ -18,13 +18,13 @@ from torch import Tensor
 
 from pluralis.engine.kernels import fused_experts, reference
 from pluralis.engine.kernels.fused_experts import FusedBank, SharedWorkspace
-from pluralis.engine.plugins.deepseek_v4 import moe as v4_moe
-from pluralis.engine.plugins.deepseek_v4.config import BF16, FLASH_0731, FP4, FP8_BLOCK
+from pluralis.engine.plugins.deepseek_v4.config import BF16, FLASH_0731, FP4, FP8_BLOCK, V4Config
 from pluralis.engine.plugins.deepseek_v4.expert_offload import (
     ExpertOffloadConfig,
     OffloadStageRuntime,
     expert_bytes_for,
 )
+from pluralis.engine.plugins.deepseek_v4.linear import quantise_activations
 from pluralis.engine.plugins.deepseek_v4.moe import (
     ExpertWorkspaces,
     MoE,
@@ -123,7 +123,7 @@ def _make_flash_moe_sources(seed: int) -> tuple[_FlashLayerWeights, _FlashLayerW
     )
 
 
-def _flash_test_config() -> object:
+def _flash_test_config() -> V4Config:
     return replace(
         FLASH_0731,
         vocab_size=VOCAB,
@@ -160,24 +160,21 @@ def _run_sequence(
     return max_abs, max_rel
 
 
-def test_v4_flash_expert_offload_1tok_decode_and_6tok_verify_parity_on_sm120(
-    lane_summary: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_v4_flash_expert_offload_1tok_decode_and_6tok_verify_parity_on_sm120(lane_summary: list[str]) -> None:
     """On RTX 5070 (sm_120), RAM-offloaded + VRAM-LRU-cached MoE matches VRAM-resident `fused_experts` MoE bit for
     bit across 1-token decode, 6-token verify, tiny-cache overflow, and greedy row micro-batching while reporting
     positive hit rate, evictions, DMA ms/layer, and compute ms/layer."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability(CUDA) != (12, 0):
         pytest.skip("requires an sm_120 CUDA GPU")
 
-    if importlib.util.find_spec("tvm_ffi") is None:
-        # why: local sm_120 bench venv lacks tvm_ffi; reference.fp8_quant produces bit-identical e4m3/e8m0 on CUDA
-        monkeypatch.setattr(
-            v4_moe,
-            "quantise_activations",
-            lambda x, *, round_scale, scale_dtype: reference.fp8_quant(
-                x, FP8_BLOCK, round_scale=round_scale, scale_dtype=scale_dtype
-            ),
+    # why: local sm_120 bench venv lacks tvm_ffi; pass reference.fp8_quant through MoE's quantise port
+    quantise = (
+        quantise_activations
+        if importlib.util.find_spec("tvm_ffi") is not None
+        else lambda x, *, round_scale, scale_dtype: reference.fp8_quant(
+            x, FP8_BLOCK, round_scale=round_scale, scale_dtype=scale_dtype
         )
+    )
 
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(CUDA)
@@ -192,6 +189,7 @@ def test_v4_flash_expert_offload_1tok_decode_and_6tok_verify_parity_on_sm120(
         MoeLevers(dispatch=MoeDispatch.GROUPED, in_graph=False, megamoe=False),
         deep_gemm=False,
         workspace=ExpertWorkspaces(fused=SharedWorkspace(), wide=None),
+        quantise=quantise,
     )
     offload_cfg = ExpertOffloadConfig(enabled=True, cache_slots=16, staging_slots=36)
     runtime = OffloadStageRuntime(
@@ -205,6 +203,7 @@ def test_v4_flash_expert_offload_1tok_decode_and_6tok_verify_parity_on_sm120(
         MoeLevers(dispatch=MoeDispatch.OFFLOAD, in_graph=False, megamoe=False),
         deep_gemm=False,
         workspace=ExpertWorkspaces(fused=SharedWorkspace(), wide=None, offload=runtime),
+        quantise=quantise,
     )
 
     gen = torch.Generator(device="cpu").manual_seed(99)
@@ -256,6 +255,7 @@ def test_v4_flash_expert_offload_1tok_decode_and_6tok_verify_parity_on_sm120(
         MoeLevers(dispatch=MoeDispatch.OFFLOAD, in_graph=False, megamoe=False),
         deep_gemm=False,
         workspace=ExpertWorkspaces(fused=SharedWorkspace(), wide=None, offload=micro_runtime),
+        quantise=quantise,
     )
     micro_abs, micro_rel = _run_sequence(ref_moe, micro_moe, [[0, 4, 8, 12, 16, 20]], gen)
     micro_metrics = micro_runtime.finish_round()

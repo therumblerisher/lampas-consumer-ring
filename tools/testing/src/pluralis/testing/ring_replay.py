@@ -71,7 +71,9 @@ def replay_tail(plan: RingPlan, arm: Path, workload: Path, tail_id: str) -> int:
     words += [] if plan.tail.checkpoint_folder is None else ["--checkpoint-folder", plan.tail.checkpoint_folder]
     words += ["--run", str(arm), "--workload", str(workload)]
     command = [sys.executable, "-m", "pluralis.testing.stage_replay", *words]
-    environment = os.environ | gpu_environment(plan.tail.device)
+    environment = os.environ | gpu_environment(
+        plan.tail.device, expert_offload=plan.expert_offload, expert_cache_gb=plan.expert_cache_gb
+    )
     try:  # boundary: a replay past REPLAY_S is over, as a remote replay's wait ends at its deadline
         return subprocess.run(command, env=environment, check=False, timeout=REPLAY_S).returncode  # noqa: S603  # why: the command is this launcher's own, its paths the arm's, no peer's input
     except subprocess.TimeoutExpired:

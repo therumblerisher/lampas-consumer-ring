@@ -22,6 +22,7 @@ key-folder plan whose stages lack one or name a host that isn't loopback, is ref
 with `PlanError`, so no plan gives the driver a key to another box.
 """
 
+import math
 import re
 from pathlib import Path
 from typing import Annotated, Final
@@ -103,11 +104,18 @@ class RingPlan(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     expert_cache_gb: float | None = None
 
     def __post_init__(self) -> None:
-        """Refuse a transport no declaration names, which no stage's `--adapter` takes; msgspec's decode raises it as
-        a `ValidationError` naming the field."""
+        """Refuse a transport no declaration names and invalid expert-offload cache budgets; msgspec's decode raises
+        it as a `ValidationError` naming the field."""
         if self.transport not in TRANSPORTS:
             why = f"transport {self.transport!r} is none of {sorted(TRANSPORTS)}"
             raise ValueError(why)
+        if self.expert_cache_gb is not None:
+            if not self.expert_offload:
+                why = "expert_cache_gb requires expert_offload to be true"
+                raise ValueError(why)
+            if not math.isfinite(self.expert_cache_gb) or self.expert_cache_gb < 0.0:
+                why = f"expert_cache_gb must be a finite non-negative number, not {self.expert_cache_gb!r}"
+                raise ValueError(why)
 
     def ring_model(self) -> RingModel:
         """The model and partition the ring serves."""

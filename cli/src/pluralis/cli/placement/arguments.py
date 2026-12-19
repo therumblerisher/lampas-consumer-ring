@@ -94,7 +94,7 @@ def _search_options(step: argparse.ArgumentParser) -> None:
         "--min-ram-gb",
         type=finite_at_least_zero,
         default=0.0,
-        help="the least host RAM an offer may have, in decimal GB; 0 by default",
+        help="the least host RAM an offer may have, in GiB; 0 by default",
     )
     step.add_argument(
         "--model", default=models.NAMES["deepseek-v4-flash"], help="the model whose verify frame the bursts send"

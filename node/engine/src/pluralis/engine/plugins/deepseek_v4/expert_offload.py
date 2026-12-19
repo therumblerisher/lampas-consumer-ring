@@ -14,7 +14,6 @@ round in `finish_round` so per-layer execution never stalls on host synchronizat
 """
 
 import math
-import os
 import re
 import sys
 from collections import OrderedDict
@@ -128,14 +127,14 @@ class ExpertOffloadConfig:
         _check_float("reserve_vram_gb", self.reserve_vram_gb)
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> "ExpertOffloadConfig":
+    def from_env(cls, environ: Mapping[str, str]) -> "ExpertOffloadConfig":
         """Parse offload settings from `PLURALIS_EXPERT_*` (falling back to the CLI command's env prefix)."""
-        env, fallback = os.environ if environ is None else environ, _command_env_prefix()
-        enabled = _lookup_env(env, "EXPERT_OFFLOAD", fallback)
-        cache_gb = _lookup_env(env, "EXPERT_CACHE_GB", fallback)
-        cache_slots = _lookup_env(env, "EXPERT_CACHE_SLOTS", fallback)
-        staging = _lookup_env(env, "EXPERT_STAGING_SLOTS", fallback)
-        reserve = _lookup_env(env, "EXPERT_RESERVE_VRAM_GB", fallback)
+        fallback = _command_env_prefix()
+        enabled = _lookup_env(environ, "EXPERT_OFFLOAD", fallback)
+        cache_gb = _lookup_env(environ, "EXPERT_CACHE_GB", fallback)
+        cache_slots = _lookup_env(environ, "EXPERT_CACHE_SLOTS", fallback)
+        staging = _lookup_env(environ, "EXPERT_STAGING_SLOTS", fallback)
+        reserve = _lookup_env(environ, "EXPERT_RESERVE_VRAM_GB", fallback)
         return cls(
             enabled=_parse_bool(*enabled) if enabled is not None else False,
             cache_gb=_parse_nonneg_float(*cache_gb) if cache_gb is not None else None,
@@ -146,7 +145,8 @@ class ExpertOffloadConfig:
 
     def resolved_staging_slots(self, n_routed_experts: int) -> int:
         """Staging slots per buffer for a model with `n_routed_experts` routed experts."""
-        return min(DEFAULT_STAGING_SLOTS, n_routed_experts) if self.staging_slots is None else self.staging_slots
+        chosen = DEFAULT_STAGING_SLOTS if self.staging_slots is None else self.staging_slots
+        return min(chosen, n_routed_experts)
 
     def explicit_cache_slots(self, expert_bytes: int) -> int | None:
         """Configured cache slot count if `cache_slots` or `cache_gb` was set, or None for free-VRAM auto-sizing."""
@@ -217,12 +217,8 @@ class OffloadStats:
     """Per-round and cumulative counters for routed-expert cache behavior and async DMA/compute latency."""
 
     def __init__(self, cache_capacity: int = 0) -> None:
-        self.hits = self.misses = self.evictions = self.calls = 0
-        self.dma_ms_total = self.compute_ms_total = 0.0
-        self.cache_used = 0
         self.cache_capacity = cache_capacity
-        self.total_hits = self.total_misses = self.total_evictions = self.total_calls = 0
-        self.total_dma_ms = self.total_compute_ms = 0.0
+        self.reset_all(cache_used=0)
 
     @property
     def hit_rate_pct(self) -> float:
@@ -238,18 +234,17 @@ class OffloadStats:
         return self.compute_ms_total / self.calls if self.calls > 0 else 0.0
 
     def record_cache(self, *, hits: int, misses: int, evictions: int, cache_used: int) -> None:
-        self.hits, self.misses, self.evictions, self.cache_used = (
-            self.hits + hits,
-            self.misses + misses,
-            self.evictions + evictions,
-            cache_used,
-        )
+        self.hits += hits
+        self.misses += misses
+        self.evictions += evictions
+        self.cache_used = cache_used
 
     def record_call(self) -> None:
         self.calls += 1
 
     def record_timing(self, *, dma_ms: float, compute_ms: float) -> None:
-        self.dma_ms_total, self.compute_ms_total = self.dma_ms_total + dma_ms, self.compute_ms_total + compute_ms
+        self.dma_ms_total += dma_ms
+        self.compute_ms_total += compute_ms
 
     def finish_round(self, *, cache_used: int | None = None) -> OffloadRoundMetrics:
         """Snapshot the round, emit a structured INFO line, fold into cumulative totals, and reset round counters."""
@@ -279,6 +274,13 @@ class OffloadStats:
         self.hits = self.misses = self.evictions = self.calls = 0
         self.dma_ms_total = self.compute_ms_total = 0.0
         return metrics
+
+    def reset_all(self, *, cache_used: int) -> None:
+        """Zero both per-round and cumulative counters without emitting a log line (used after stage warm-up)."""
+        self.hits = self.misses = self.evictions = self.calls = 0
+        self.dma_ms_total = self.compute_ms_total = self.total_dma_ms = self.total_compute_ms = 0.0
+        self.total_hits = self.total_misses = self.total_evictions = self.total_calls = 0
+        self.cache_used = cache_used
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -345,10 +347,11 @@ class VramExpertCache:
 
     def resolve_frame(self, layer_id: int, unique_experts: Sequence[int]) -> FramePlan:
         """Plan hits, misses, and LRU evictions without evicting any expert needed by the current frame."""
+        deduped = list(dict.fromkeys(unique_experts))
         hits: list[CacheHit] = []
         pending_misses: list[tuple[int, int]] = []
         active: set[tuple[int, int]] = set()
-        for local_id, expert_id in enumerate(unique_experts):
+        for local_id, expert_id in enumerate(deduped):
             key = (layer_id, expert_id)
             slot = self._entries.get(key)
             if slot is not None:
@@ -417,7 +420,6 @@ def _partition_rows(id_rows: Sequence[Sequence[int]], staging_slots: int) -> lis
 def _copy_expert(
     dst: FusedBank | VramExpertCache, dst_idx: int, src: FusedBank | VramExpertCache | HostFusedBank, src_idx: int
 ) -> None:
-    """Issue four non-blocking copies for one expert across codes and scale tensors."""
     dst.w13[dst_idx].copy_(src.w13[src_idx], non_blocking=True)
     dst.w13_scale[dst_idx].copy_(src.w13_scale[src_idx], non_blocking=True)
     dst.w2[dst_idx].copy_(src.w2[src_idx], non_blocking=True)
@@ -427,7 +429,7 @@ def _copy_expert(
 class OffloadStageRuntime:
     """Stage-wide runtime owning the VRAM LRU expert cache, double-buffered staging banks, copy stream, and metrics."""
 
-    def __init__(  # why: config, device, and model MoE dimensions
+    def __init__(  # why: config, device, model MoE dimensions, and post-init VRAM reserve
         self,
         config: ExpertOffloadConfig,
         device: torch.device,
@@ -436,6 +438,7 @@ class OffloadStageRuntime:
         inter: int,
         n_routed_experts: int,
         picks: int,
+        extra_reserve_bytes: int = 0,
     ) -> None:
         staging_slots = config.resolved_staging_slots(n_routed_experts)
         if staging_slots < picks:
@@ -447,24 +450,21 @@ class OffloadStageRuntime:
             capacity = explicit
         elif device.type == "cuda":
             free_bytes, _ = torch.cuda.mem_get_info(device)
-            available = max(0, free_bytes - 2 * staging_slots * expert_bytes - int(config.reserve_vram_gb * _GIB))
-            capacity = available // expert_bytes
+            reserve = int(config.reserve_vram_gb * _GIB) + max(0, extra_reserve_bytes)
+            capacity = max(0, free_bytes - 2 * staging_slots * expert_bytes - reserve) // expert_bytes
         else:
             capacity = 0
         self.config, self._device, self._hidden, self._inter = config, device, hidden, inter
         self.staging_slots = staging_slots
-        self._staging = (
-            _empty_staging_bank(staging_slots, hidden, inter, device),
-            _empty_staging_bank(staging_slots, hidden, inter, device),
-        )
+        self._staging = tuple(_empty_staging_bank(staging_slots, hidden, inter, device) for _ in range(2))
         self.cache = VramExpertCache(capacity, hidden=hidden, inter=inter, device=device)
         self.stats = OffloadStats(cache_capacity=capacity)
-        self._copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
-        self._ready_events = (torch.cuda.Event(), torch.cuda.Event()) if device.type == "cuda" else None
-        self._free_events = (torch.cuda.Event(), torch.cuda.Event()) if device.type == "cuda" else None
-        self._buf_in_use = [False, False]
-        self._next_buf = 0
-        self._pending_timings: list[tuple[torch.cuda.Event, torch.cuda.Event, torch.cuda.Event, torch.cuda.Event]] = []
+        is_cuda = device.type == "cuda"
+        self._copy_stream = torch.cuda.Stream(device=device) if is_cuda else None
+        self._ready_events = (torch.cuda.Event(), torch.cuda.Event()) if is_cuda else None
+        self._free_events = (torch.cuda.Event(), torch.cuda.Event()) if is_cuda else None
+        self._buf_in_use, self._next_buf = [False, False], 0
+        self._pending_timings: list[tuple[torch.cuda.Event, ...]] = []
 
     @property
     def staging_bank(self) -> FusedBank:
@@ -580,10 +580,21 @@ class OffloadStageRuntime:
     def finish_round(self) -> OffloadRoundMetrics:
         """Flush queued CUDA timing events, emit structured INFO metrics, and reset per-round counters."""
         if self._pending_timings:
-            self._pending_timings[-1][1].synchronize()
-            self._pending_timings[-1][3].synchronize()
-            dma_ms = sum(d0.elapsed_time(d1) for d0, d1, _, _ in self._pending_timings)
-            comp_ms = sum(c0.elapsed_time(c1) for _, _, c0, c1 in self._pending_timings)
-            self._pending_timings.clear()
-            self.stats.record_timing(dma_ms=dma_ms, compute_ms=comp_ms)
+            self._drain_timings(record=True)
         return self.stats.finish_round(cache_used=self.cache.used)
+
+    def flush_and_reset_stats(self) -> None:
+        """Drain any queued warm-up CUDA events and clear round and cumulative counters without logging."""
+        if self._pending_timings:
+            self._drain_timings(record=False)
+        self.stats.reset_all(cache_used=self.cache.used)
+
+    def _drain_timings(self, *, record: bool) -> None:
+        self._pending_timings[-1][1].synchronize()
+        self._pending_timings[-1][3].synchronize()
+        if record:
+            self.stats.record_timing(
+                dma_ms=sum(d0.elapsed_time(d1) for d0, d1, _, _ in self._pending_timings),
+                compute_ms=sum(c0.elapsed_time(c1) for _, _, c0, c1 in self._pending_timings),
+            )
+        self._pending_timings.clear()

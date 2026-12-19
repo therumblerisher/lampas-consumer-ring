@@ -29,7 +29,8 @@ SCRIPT_SUFFIX: Final = ".replay.sh"
 
 def remote_command(stage: RemoteStage, node_id: str, record: str) -> str:
     """The shell command that replays the stage `node_id` from `record` on its box, in its checkout."""
-    variables = [f"{name}={shlex.quote(value)}" for name, value in gpu_environment(stage.device).items()]
+    env = gpu_environment(stage.device, expert_offload=stage.expert_offload, expert_cache_gb=stage.expert_cache_gb)
+    variables = [f"{name}={shlex.quote(value)}" for name, value in env.items()]
     words = [
         ".venv/bin/python",
         "-m",

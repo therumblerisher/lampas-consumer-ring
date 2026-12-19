@@ -124,8 +124,8 @@ class DeepSeekV4Plugin:
         self._checkpoints = checkpoints
         self._sink = sink
         self._fp8_wo_a_models = fp8_wo_a_models
-        self._offload = ExpertOffloadConfig.from_env() if offload is None else offload
-        self._offload_runtime: OffloadStageRuntime | None = None
+        self._offload = ExpertOffloadConfig() if offload is None else offload
+        self._offload_runtime: tuple[tuple[str, torch.device], OffloadStageRuntime] | None = None
         # invariant: a process serves one stage, so the plugin keeps the one stage's checkpoint weights it loaded last,
         # which the tail's drafter takes too
         self._loaded: tuple[tuple[str, int, int], CheckpointWeights] | None = None
@@ -241,7 +241,9 @@ class DeepSeekV4Plugin:
             deep_gemm=_runs_deep_gemm(manifest.model_id, device),
             offload=self._offload,
         )
-        self._offload_runtime = model.offload_runtime
+        self._offload_runtime = (
+            ((manifest.model_id, device), model.offload_runtime) if model.offload_runtime is not None else None
+        )
         # why: every step the first slot can meet runs at load, its prompt and verify chunks included, so no frame on
         # it builds a kernel or captures a step inside a plan's deadline
         model.warm(manifest.profile.draft_length)
@@ -276,6 +278,11 @@ class DeepSeekV4Plugin:
         weights = self._weights(manifest, manifest.coordinator_stage, device)
         # why: the drafter takes the stage's fastest levers, so on a GPU its steps replay as graphs (`drafter.py`),
         # and the stage's attention state, so its windows are fp8 pages where the stage's layers' rings are
+        shared_runtime = (
+            self._offload_runtime[1]
+            if self._offload_runtime is not None and self._offload_runtime[0] == (manifest.model_id, device)
+            else None
+        )
         drafter = DSparkDrafter(
             config,
             weights,
@@ -283,7 +290,7 @@ class DeepSeekV4Plugin:
             fastest_levers(config, device, offload=self._offload),
             fp8_windows=holds_fp8_state(config, device, switch=keeps_attention_state_in_fp8(manifest.model_id)),
             offload=self._offload,
-            offload_runtime=self._offload_runtime,
+            offload_runtime=shared_runtime,
         )
         # why: the drafter's kernels compile at load, as the stage's do, and its families run before the report
         drafter.warm()

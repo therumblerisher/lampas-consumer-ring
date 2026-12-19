@@ -384,6 +384,8 @@ class DSparkDrafter:
         self.commit(state, 0, taps, [WARM_TOKEN])
         self.draft(state, 1, WARM_TOKEN, self._config.dspark_block_size, _warm_proposal)
         self.release_state(state)
+        if self._offload_runtime is not None:
+            self._offload_runtime.flush_and_reset_stats()
 
     @property
     def window(self) -> int:
