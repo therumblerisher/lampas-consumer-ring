@@ -8849,3 +8849,36 @@ platforms = ["linux", "macos"]
 faults = []
 evidence = "the body's fetch against the stand-in store with b4.pt removed, answered 404, and with b4.pt's key holding as many zero bytes, failing its pinned SHA-256: exit 1, one line naming b4.pt with `store http_404` or `store digest_mismatch`, b2.pt and dsv4_embed.pt placed, no b4.pt or part file, and the plugin's plan refused with codec_state_missing naming b4.pt"
 owner = "testing"
+
+[[assertion]]
+id = "OFFLOAD-1"
+clause = "opt-in DeepSeek V4 routed-expert RAM offload parses its environment and typed config cleanly, maintains LRU cache hit, miss, eviction and active-frame-protection invariants, keeps non-offload stage memory and headroom admission unchanged, and admits 12 to 24 GB GPUs with at least 64 GB host RAM when offload is enabled while refusing insufficient GPU or host RAM"
+source = "node/engine/src/pluralis/engine/plugins/deepseek_v4/expert_offload.py, moe.py, memory.py, checkpoint_weights.py, and node/engine/src/pluralis/engine/plugins/memory.py"
+tier = 1
+lanes = ["unit"]
+platforms = ["any"]
+faults = []
+evidence = "unit tests of ExpertOffloadConfig env parsing and validation, VramExpertCache hit/miss/eviction/overflow invariants, host-pinned checkpoint bank placement, offloaded stage_memory accounting, and consumer-GPU offload admission vs unchanged non-offload refusal"
+owner = "engine"
+
+[[assertion]]
+id = "OFFLOAD-2"
+clause = "on an sm_120 GPU, DeepSeek V4 MoE with pinned-RAM FP4 routed-expert offloading, VRAM LRU cache and double-buffered async PCIe staging matches the VRAM-resident grouped fused_experts dispatch within the kernel's fp64 margin (bit-exact when sorted ascending by global expert id) across 1-token decode and 6-token verify frames exercising cache hits, misses and LRU evictions, while reporting real hit rate, DMA ms/layer and compute ms/layer"
+source = "node/engine/src/pluralis/engine/plugins/deepseek_v4/expert_offload.py, moe.py, and node/engine/src/pluralis/engine/kernels/fused_experts.py"
+tier = 0
+lanes = ["gpu"]
+platforms = ["linux"]
+faults = []
+evidence = "local RTX 5070 (sm_120) parity test comparing VRAM-resident MoE against offloaded+cached MoE for 1-token decode and 6-token verify across multi-step sequences triggering cold misses, warm hits, LRU evictions and tiny-cache overflow, asserting max abs/rel diff and non-zero timing and hit-rate metrics"
+owner = "engine"
+
+[[assertion]]
+id = "CONSUMER-1"
+clause = "the CLI consumer-GPU preset (--consumer, --min-ram-gb, --expert-cache-gb) filters vast offers by host RAM (cpu_ram) alongside GPU names RTX 5070 Ti and RTX 5070, propagates offload environment variables into remote GPU stage setup scripts, and leaves non-consumer defaults and user help unchanged"
+source = "cli/src/pluralis/cli/rental.py, up_inputs.py, dispatch.py, up.py, gpu_stage.py, placement/arguments.py, and placement/fleet.py"
+tier = 2
+lanes = ["unit"]
+platforms = ["any"]
+faults = []
+evidence = "CLI unit tests covering Offer.ram_bytes parsing and OfferRefusal.HOST_MEMORY filtering, up --consumer shape and seed words, placement --min-ram-gb parsing and Vast query filtering, gpu_stage offload env propagation, and unchanged default up/help behavior"
+owner = "cli"
